@@ -1634,11 +1634,20 @@ create_svgs_for_all_phenotypes <- function() {
 
   studies <- vroom::vroom(glue::glue(results_dir, "latest/studies_processed.tsv.gz"), show_col_types = F) |>
     dplyr::filter(data_type == "phenotype" & variant_type == "common")
-  # dplyr::filter(study_name == "ebi-a-GCST90002384")
 
-  lapply(seq_len(nrow(studies)), function(i) {
+  # One fork per study (mc.preschedule = FALSE) so memory is released after each study and uneven study sizes
+  # balance out. Each worker holds a full GWAS + ggplot in memory, so keep this well below the core count.
+  parallel::mclapply(seq_len(nrow(studies)), mc.cores = 30, mc.preschedule = FALSE, function(i) {
+    data.table::setDTthreads(1)
     study <- studies[i, ]
-    # if (file.exists(glue::glue('{study$extracted_location}/svgs/full.zip'))) return()
+    # Skip studies already re-rendered with the compressed y axis (full.json gained compression_start_lp)
+    json_file <- glue::glue("{study$extracted_location}/svgs/full.json")
+    already_fixed <- file.exists(json_file) &&
+      any(grepl("compression_start_lp", readLines(json_file, warn = FALSE), fixed = TRUE))
+    if (already_fixed) {
+      message(glue::glue("Skipping {study$study_name} as it has already been fixed"))
+      return(invisible(NULL))
+    }
 
     print(study$study_name)
     dir.create(glue::glue("{study$extracted_location}/svgs"), showWarnings = F, recursive = T)
@@ -2315,6 +2324,64 @@ print_alleles_to_flip <- function() {
     return()
   })
   return()
+}
+
+# One-off: some imputed files (written around 2026-09-29) are missing the IMPUTED column, which breaks finemapping.
+# Removes them from imputed_studies.tsv, along with their finemapped and pairwise coloc results,
+# so the pipeline re-imputes, re-finemaps and re-colocs them on the next run.
+remove_imputations_missing_imputed_column <- function() {
+  ld_block_dirs <- dirname(Sys.glob(glue::glue("{ld_block_data_dir}*/*/*/imputed_studies.tsv")))
+  message(glue::glue("Checking {length(ld_block_dirs)} LD blocks"))
+
+  removed <- parallel::mclapply(ld_block_dirs, mc.cores = 20, mc.preschedule = FALSE, function(ld_block_dir) {
+    imputed_studies_file <- file.path(ld_block_dir, "imputed_studies.tsv")
+    imputed_studies <- vroom::vroom(imputed_studies_file, show_col_types = F, col_types = imputed_column_types)
+
+    missing_imputed_column <- vapply(imputed_studies$file, function(file) {
+      if (!file.exists(file)) {
+        return(FALSE)
+      }
+      header <- readLines(file, n = 1)
+      return(length(header) == 0 || !"IMPUTED" %in% strsplit(header, "\t")[[1]])
+    }, logical(1))
+
+    bad_studies <- imputed_studies[missing_imputed_column, , drop = FALSE]
+    if (nrow(bad_studies) == 0) {
+      return(NULL)
+    }
+    message(glue::glue("{ld_block_dir}: removing {nrow(bad_studies)} imputed studies"))
+    vroom::vroom_write(dplyr::filter(imputed_studies, !file %in% bad_studies$file), imputed_studies_file)
+
+    finemapped_studies_file <- file.path(ld_block_dir, "finemapped_studies.tsv")
+    if (file.exists(finemapped_studies_file)) {
+      finemapped_studies <- vroom::vroom(finemapped_studies_file, show_col_types = F)
+      if (any(finemapped_studies$study %in% bad_studies$study)) {
+        vroom::vroom_write(dplyr::filter(finemapped_studies, !study %in% bad_studies$study), finemapped_studies_file)
+      }
+    }
+
+    flattened_block_name <- flattened_ld_block_name(sub(ld_block_data_dir, "", ld_block_dir, fixed = TRUE))
+    study_dirs <- dirname(dirname(bad_studies$file))
+    finemapped_files <- Sys.glob(glue::glue("{study_dirs}/finemapped/{flattened_block_name}_*"))
+    file.remove(finemapped_files)
+
+    pairwise_coloc_file <- file.path(ld_block_dir, "coloc_pairwise_results.tsv.gz")
+    if (file.exists(pairwise_coloc_file)) {
+      pairwise_coloc <- vroom::vroom(pairwise_coloc_file, show_col_types = F)
+      bad_coloc_rows <- pairwise_coloc$study_a %in% bad_studies$study | pairwise_coloc$study_b %in% bad_studies$study
+      if (any(bad_coloc_rows)) {
+        vroom::vroom_write(pairwise_coloc[!bad_coloc_rows, ], pairwise_coloc_file)
+      }
+    }
+
+    return(dplyr::select(bad_studies, study, file, ld_block))
+  }) |> dplyr::bind_rows()
+
+  message(glue::glue(
+    "Removed {nrow(removed)} imputed files across {length(unique(removed$ld_block))} LD blocks ",
+    "({length(unique(removed$study))} studies)"
+  ))
+  return(removed)
 }
 
 

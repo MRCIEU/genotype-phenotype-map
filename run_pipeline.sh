@@ -46,7 +46,7 @@ snakemake_log=$DATA_DIR/pipeline_metadata/logs/snakemake.log
 mkdir -p $(dirname $snakemake_log)
 
 export IMAGE=docker://mrcieu/genotype-phenotype-map:1.0.0
-export APPTAINER_VARS="--nv -B /local-scratch -B /projects -B /local-scratch/tmp:/tmp -B /home/$(whoami) -B $(pwd):/home/pipeline --env PIPELINE_VERSION=$PIPELINE_VERSION --env BLOCK_LIST=$BLOCK_LIST --pwd /home/pipeline "
+export APPTAINER_VARS="--nv -B /local-scratch -B /projects -B /local-scratch/tmp:/tmp -B /home/$(whoami) -B $(pwd):/home/pipeline --env PIPELINE_VERSION=$PIPELINE_VERSION --env BLOCK_LIST=$BLOCK_LIST --env VROOM_THREADS=1 --pwd /home/pipeline "
 
 echo "Start time $(date)"
 echo "PIPELINE_VERSION=$PIPELINE_VERSION BLOCK_LIST=${BLOCK_LIST:-<empty>}"

@@ -296,7 +296,7 @@ standardise_extracted_gwas <- function(gwas, ld_matrix_info, is_rare_study = F) 
   }
 
   if (!"Z" %in% colnames(gwas)) {
-    zero_se <- gwas$SE == 0
+    zero_se <- !is.na(gwas$SE) & gwas$SE == 0
     if (any(zero_se)) {
       # Source files often round tiny SEs to 0 (common in huge-N studies).
       # Back-derive the true SE from BETA and P instead of substituting an

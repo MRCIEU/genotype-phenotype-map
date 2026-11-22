@@ -800,7 +800,16 @@ format_pleiotropy_scores <- function(studies_db) {
 }
 
 load_data_into_coloc_pairs_db <- function(coloc_pairs_full_conn, coloc_pairs_significant_conn, studies_db) {
-  pairwise_colocs <- data.table::fread(file.path(args$results_dir, "coloc_pairwise_results.tsv.gz"))
+  # Only read the columns needed for the coloc pairs tables, the file can have ~1B rows
+  pairwise_colocs <- data.table::fread(
+    file.path(args$results_dir, "coloc_pairwise_results.tsv.gz"),
+    select = c(
+      "unique_study_a", "unique_study_b", "ignore",
+      "PP.H0.abf", "PP.H1.abf", "PP.H2.abf", "PP.H3.abf", "PP.H4.abf",
+      "false_positive", "false_negative"
+    ),
+    showProgress = FALSE
+  )
   pairwise_colocs <- pairwise_colocs[!is.na(PP.H4.abf) & ignore == FALSE]
   print(paste("Found", nrow(pairwise_colocs), "pairwise colocs"))
 
@@ -849,9 +858,11 @@ load_data_into_coloc_pairs_db <- function(coloc_pairs_full_conn, coloc_pairs_sig
     pairwise_colocs <- pairwise_colocs[!is.na(study_extraction_a_id) & !is.na(study_extraction_b_id)]
   }
 
-  pairwise_colocs <- pairwise_colocs |>
-    dplyr::select(get_table_column_names(coloc_pairs_full_table)) |>
-    dplyr::arrange(study_extraction_a_id, study_extraction_b_id)
+  # Select and sort in place rather than with dplyr, to avoid copying the full table
+  coloc_pairs_full_columns <- get_table_column_names(coloc_pairs_full_table)
+  pairwise_colocs[, setdiff(names(pairwise_colocs), coloc_pairs_full_columns) := NULL]
+  data.table::setcolorder(pairwise_colocs, coloc_pairs_full_columns)
+  data.table::setorder(pairwise_colocs, study_extraction_a_id, study_extraction_b_id)
 
   DBI::dbAppendTable(coloc_pairs_full_conn, coloc_pairs_full_table$name, pairwise_colocs)
 

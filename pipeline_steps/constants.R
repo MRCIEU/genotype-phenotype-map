@@ -1,4 +1,8 @@
-options(error = function() traceback(20))
+# Non-interactive scripts must exit non-zero on error, otherwise Rscript exits 0 and snakemake carries on
+options(error = function() {
+  traceback(20)
+  if (!interactive()) quit(save = "no", status = 1)
+})
 Sys.setenv("VROOM_CONNECTION_SIZE" = 500000)
 options(duckdb.shared_home = TRUE)
 

@@ -21,3 +21,4 @@ trans*,splice_variant,interval,besd,interval_sqtl,/local-scratch/data/hg38/inter
 *,protein,decode,besd,none,/local-scratch/data/hg38/decode,EUR,GRCh38,1.5e-4,common,json,dense,FALSE
 BreastMammaryTissue_chr[2-9]*,methylation,gtex,besd,methqtl,/local-scratch/data/hg38/GTEx-methQTL-v10,EUR,GRCh38,1.5e-4,common,json,dense,TRUE
 BreastMammaryTissue_chr1[0-3]*,methylation,gtex,besd,methqtl,/local-scratch/data/hg38/GTEx-methQTL-v10,EUR,GRCh38,1.5e-4,common,json,dense,TRUE
+Liver-chr*,gene_expression,broadaway,besd,none,/local-scratch/data/hg38/Broadaway-eQTL,EUR,GRCh38,1.5e-4,common,json,dense,FALSE

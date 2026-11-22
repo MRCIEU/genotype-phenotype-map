@@ -141,13 +141,13 @@ sync_static_web_files <- function() {
   groups_src <- file.path(svg_dir, "groups", "")
 
   if (dir.exists(file.path(svg_dir, "traits"))) {
-    run_rsync(traits_src, oracle_api_server, file.path(api_server_svg_dir, "traits"))
+    run_rsync(traits_src, oracle_api_server, file.path(api_server_svg_dir, "traits_new"))
   } else {
     warning(paste("Source directory does not exist:", traits_src))
   }
 
   if (dir.exists(file.path(svg_dir, "groups"))) {
-    run_rsync(groups_src, oracle_api_server, file.path(api_server_svg_dir, "groups"))
+    run_rsync(groups_src, oracle_api_server, file.path(api_server_svg_dir, "groups_new"))
   } else {
     warning(paste("Source directory does not exist:", groups_src))
   }

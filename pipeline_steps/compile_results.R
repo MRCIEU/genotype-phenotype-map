@@ -103,7 +103,8 @@ main <- function() {
   vroom::vroom_write(pipeline_data$study_extractions, args$study_extractions_file)
   vroom::vroom_write(pipeline_data$rare_results, args$rare_results_file)
   vroom::vroom_write(pipeline_data$coloc_clustered_results, args$coloc_clustered_results_file)
-  vroom::vroom_write(pipeline_data$coloc_pairwise_results, args$coloc_pairwise_results_file)
+  # vroom_write fails on >2GB chunks ("too large a block specified") at ~1B rows; fwrite handles it
+  data.table::fwrite(pipeline_data$coloc_pairwise_results, args$coloc_pairwise_results_file, sep = "\t", na = "NA")
   return()
 }
 

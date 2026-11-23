@@ -92,9 +92,7 @@ fi
 
 apptainer run $APPTAINER_VARS $IMAGE snakemake --profile ./ "${SNAKEMAKE_ARGS[@]}" &>> $snakemake_log
 
-# apptainer run $APPTAINER_VARS $IMAGE Rscript pipeline_steps/post_pipeline_cleanup.R \
-#   --current_results_dir $RESULTS_DIR/$PIPELINE_VERSION \
-#   --pipeline_summary_file $RESULTS_DIR/$PIPELINE_VERSION/pipeline_summary.html &>> $snakemake_log
+apptainer run $APPTAINER_VARS $IMAGE bash -c "cd scripts && Rscript cleanup_empty_study_directories.R" &>> $snakemake_log
 
 # rm $DATA_DIR/pipeline_metadata/studies_to_process.tsv
 echo "End time $(date)"

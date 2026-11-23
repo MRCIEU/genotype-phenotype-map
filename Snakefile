@@ -74,6 +74,9 @@ ld_db_file = _under_version('ld.db')
 gwas_upload_db_file = _under_version('gwas_upload.db')
 create_dbs_done_file = _under_version('create_dbs_done')
 
+latest_results_dir = os.path.join(RESULTS_DIR.rstrip(os.sep), 'latest')
+latest_results_updated_file = _under_version('latest_results_updated')
+
 backup_done_file = _under_version('backup_done')
 sync_done_file = _under_version('sync_done')
 
@@ -101,7 +104,8 @@ rule all:
         ld_db_file,
         gwas_upload_db_file,
         create_dbs_done_file,
-        static_web_files_ready_file
+        static_web_files_ready_file,
+        latest_results_updated_file
 
 rule extract_regions_from_studies:
     params: lambda wildcards: list(filter(bool, wildcards.study_location.split("/")))[-1]
@@ -377,6 +381,22 @@ rule create_static_web_files:
             --results_dir {params.results_dir} \
             --static_web_dir {params.static_web_dir} \
             --static_web_files_ready_file {output}
+        """
+
+# compile_results reads studies_processed and traits_processed from latest/, so only copy once everything else succeeded
+rule update_latest_results:
+    input:
+        results = [coloc_pairwise_results, coloc_clustered_results, rare_results, study_extractions, new_studies_processed, new_traits_processed],
+        static_web_files_ready = static_web_files_ready_file
+    threads: 1
+    params:
+        latest_results_dir=latest_results_dir,
+    output: temporary(latest_results_updated_file)
+    shell:
+        """
+        mkdir -p {params.latest_results_dir}
+        cp {input.results} {params.latest_results_dir}/
+        touch {output}
         """
 
 onsuccess:

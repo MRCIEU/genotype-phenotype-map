@@ -27,6 +27,16 @@ parser <- argparser::add_argument(
   type = "character",
   default = NA
 )
+parser <- argparser::add_argument(
+  parser,
+  "--allow_list",
+  help = paste(
+    "CSV of study id patterns (columns: id_pattern, cis_trans) to cut a release to: the allowed studies,",
+    "plus the studies and LD blocks they colocalise with"
+  ),
+  type = "character",
+  default = NA
+)
 # OUTPUT
 parser <- argparser::add_argument(
   parser,
@@ -78,6 +88,12 @@ block_list_path <- args$block_list
 if (!is.na(block_list_path) && file.exists(block_list_path)) {
   block_list_path <- normalizePath(block_list_path)
   block_list <- vroom::vroom(block_list_path, show_col_types = F)
+}
+
+allow_list <- NULL
+if (!is.na(args$allow_list)) {
+  if (!file.exists(args$allow_list)) stop(glue::glue("Error: allow list not found: {args$allow_list}"))
+  allow_list <- vroom::vroom(args$allow_list, show_col_types = F)
 }
 
 main <- function() {
@@ -304,6 +320,52 @@ aggregate_data_produced_by_pipeline <- function(
           return(!any(paste(sub("_.*", "", trimws(ids)), block) %in% blocked_keys))
         }, strsplit(traits, ", "), ld_block))
     }
+  }
+
+  if (!is.null(allow_list) && nrow(allow_list) > 0) {
+    # A side release keeps the allowed studies, plus the studies and LD blocks they colocalise with
+    all_studies <- unique(extracted_studies$study)
+    allowed_studies <- all_studies[is_study_blocked(allow_list, all_studies, rep(NA_character_, length(all_studies)))]
+    message(glue::glue("Allowing {length(allowed_studies)} studies from {args$allow_list}"))
+
+    coloc_pairwise_results <- coloc_pairwise_results |>
+      dplyr::filter(study_a %in% allowed_studies | study_b %in% allowed_studies)
+
+    coloc_clustered_results <- coloc_clustered_results |>
+      dplyr::group_by(ld_block, component) |>
+      dplyr::filter(any(sub("_.*", "", unique_study_id) %in% allowed_studies)) |>
+      dplyr::ungroup()
+
+    rare_keys <- data.frame(study = character(), ld_block = character())
+    if (nrow(compare_rare_results) > 0 && "traits" %in% names(compare_rare_results)) {
+      compare_rare_results <- compare_rare_results |>
+        dplyr::filter(vapply(strsplit(traits, ", "), function(ids) {
+          return(any(sub("_.*", "", trimws(ids)) %in% allowed_studies))
+        }, logical(1)))
+      rare_keys <- compare_rare_results |>
+        dplyr::select(traits, ld_block) |>
+        tidyr::separate_rows(traits, sep = ", ") |>
+        dplyr::transmute(study = sub("_.*", "", trimws(traits)), ld_block)
+    }
+
+    released_keys <- dplyr::bind_rows(
+      extracted_studies |> dplyr::filter(study %in% allowed_studies) |> dplyr::select(study, ld_block),
+      coloc_pairwise_results |> dplyr::select(study = study_a, ld_block),
+      coloc_pairwise_results |> dplyr::select(study = study_b, ld_block),
+      coloc_clustered_results |> dplyr::transmute(study = sub("_.*", "", unique_study_id), ld_block),
+      rare_keys
+    ) |>
+      dplyr::distinct()
+    released_key_strings <- paste(released_keys$study, released_keys$ld_block)
+    message(glue::glue("Releasing {nrow(released_keys)} study extraction(s)"))
+
+    extracted_studies <- extracted_studies |> dplyr::filter(paste(study, ld_block) %in% released_key_strings)
+    standardised_studies <- standardised_studies |> dplyr::filter(paste(study, ld_block) %in% released_key_strings)
+    imputed_studies <- imputed_studies |> dplyr::filter(paste(study, ld_block) %in% released_key_strings)
+    finemapped_studies <- finemapped_studies |> dplyr::filter(paste(study, ld_block) %in% released_key_strings)
+
+    studies_processed <- studies_processed |> dplyr::filter(study_name %in% released_keys$study)
+    traits_processed <- traits_processed |> dplyr::filter(study_name %in% released_keys$study)
   }
 
   return(list(

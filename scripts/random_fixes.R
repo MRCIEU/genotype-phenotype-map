@@ -2384,5 +2384,76 @@ remove_imputations_missing_imputed_column <- function() {
   return(removed)
 }
 
+# One-off (Nov 2026): relabel cis/trans in every finemapped_studies.tsv by distance from each credible set's lead to
+# its study's own gene body (cis_trans_by_gene_distance, the rule finemap now applies), so finemapping isn't rerun.
+# Fixes cis blocks that the pre-4-Oct-2026 finemap bug set entirely to trans, neighbouring LD blocks inside the cis
+# window, and UKB-PPP studies whose .epi probe positions are GRCh37. Only rows labelled cis or trans with a gene
+# position change. Every changed row is written to log_file (with its old label) so the change can be reverted.
+# Run with dry_run = TRUE first; compile_results.R and create_db_from_results.R need rerunning afterwards.
+relabel_finemapped_cis_trans_by_gene_distance <- function(
+  dry_run = TRUE,
+  mc.cores = 20,
+  studies_processed_file = glue::glue("{current_results_dir}/studies_processed.tsv.gz"),
+  log_file = glue::glue(
+    "{pipeline_metadata_dir}/cis_trans_relabel_{ifelse(dry_run, 'dry_run', 'log')}_",
+    "{format(Sys.time(), '%Y%m%d_%H%M')}.tsv"
+  )
+) {
+  gene_positions <- vroom::vroom(
+    studies_processed_file,
+    col_types = vroom::cols_only(study_name = "c", data_type = "c", gene = "c", ensg = "c"),
+    show_col_types = FALSE
+  ) |>
+    load_study_gene_positions()
+  message(glue::glue("{sum(!is.na(gene_positions$gene_chr))} / {nrow(gene_positions)} studies have a gene position"))
+
+  ld_blocks <- vroom::vroom("../pipeline_steps/data/ld_blocks.tsv", show_col_types = FALSE)
+  ld_info <- construct_ld_block(ld_blocks$ancestry, ld_blocks$chr, ld_blocks$start, ld_blocks$stop)
+  ld_info <- ld_info[dir.exists(ld_info$ld_block_data), ]
+
+  changes <- parallel::mclapply(ld_info$block, mc.cores = mc.cores, function(block) {
+    finemapped_studies_file <- glue::glue("{ld_block_data_dir}/{block}/finemapped_studies.tsv")
+    if (!file.exists(finemapped_studies_file)) {
+      return(NULL)
+    }
+    finemapped_studies <- vroom::vroom(
+      finemapped_studies_file,
+      show_col_types = FALSE,
+      col_types = finemapped_column_types
+    )
+    relabelled <- finemapped_studies |>
+      dplyr::left_join(gene_positions, by = c("study" = "study_name")) |>
+      dplyr::mutate(new_cis_trans = cis_trans_by_gene_distance(cis_trans, chr, bp, gene_chr, gene_start, gene_stop))
+    if (nrow(relabelled) != nrow(finemapped_studies)) {
+      stop(glue::glue("{block}: row count changed after joining gene positions"))
+    }
+
+    changed <- relabelled |> dplyr::filter(dplyr::coalesce(cis_trans != new_cis_trans, FALSE))
+    if (nrow(changed) == 0) {
+      return(NULL)
+    }
+
+    if (!dry_run) {
+      finemapped_studies$cis_trans <- relabelled$new_cis_trans
+      vroom::vroom_write(finemapped_studies, finemapped_studies_file)
+    }
+    return(dplyr::select(changed, ld_block, unique_study_id, study, chr, bp, old_cis_trans = cis_trans, new_cis_trans))
+  })
+
+  failed <- vapply(changes, function(change) return(inherits(change, "try-error")), logical(1))
+  if (any(failed)) {
+    stop(glue::glue("{sum(failed)} LD blocks failed: {paste(ld_info$block[failed], collapse = ', ')}"))
+  }
+  changes <- dplyr::bind_rows(changes)
+
+  vroom::vroom_write(changes, log_file)
+  message(glue::glue(
+    "{ifelse(dry_run, 'Dry run: would relabel', 'Relabelled')} {nrow(changes)} credible sets in ",
+    "{length(unique(changes$ld_block))} LD blocks ({length(unique(changes$study))} studies). Log: {log_file}"
+  ))
+  print(changes |> dplyr::count(source = sub("-.*", "", study), old_cis_trans, new_cis_trans))
+  return(invisible(changes))
+}
+
 
 dedupe_studies_processed()

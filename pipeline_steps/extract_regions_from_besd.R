@@ -108,11 +108,15 @@ extract_cis_region <- function(study, p_value_threshold) {
     return()
   }
 
-  cis_region <- dplyr::filter(cis_region, BP >= ld_block$start & BP <= ld_block$stop)
+  unlink(glue::glue("{tmp_cis_region}.txt"))
+
+  # The cis window is only used to find the top hit, as it can cut off part of a large LD block
+  cis_region <- extract_ld_block_for_probe(study, ld_block)
+  if (is.null(cis_region) || nrow(cis_region) < 1) {
+    return()
+  }
   extracted_file <- glue::glue("{study$extracted_location}extracted/{study$ancestry}_{top_hit$CHR}_{top_hit$BP}.tsv.gz")
   vroom::vroom_write(cis_region, extracted_file)
-
-  unlink(glue::glue("{tmp_cis_region}.txt"))
 
   extracted_snps <- data.frame(
     chr = as.character(top_hit$CHR),
@@ -204,23 +208,10 @@ extract_trans_regions <- function(extracted_cis_snps, study, p_value_threshold) 
       chr == trans_chr & start <= trans_bp & stop > trans_bp & ancestry == study$ancestry
     )
 
-    tmp_trans_region <- withr::local_tempfile()
-    extract_region <- glue::glue(
-      "smr --beqtl-summary {study$study_location} ",
-      "--query 1 ",
-      '--snp {clumped_snp["SNP"]} ',
-      "--snp-wind 3000 ", # smr doesn't accept BP ranges, and errors if specific RSID isn't present
-      "--probe {study$probe} ",
-      "--out {tmp_trans_region}"
-    )
-    system(extract_region, wait = T, ignore.stdout = T)
-    if (!file.exists(glue::glue("{tmp_trans_region}.txt"))) {
+    trans_region <- extract_ld_block_for_probe(study, ld_block)
+    if (is.null(trans_region)) {
       return()
     }
-
-    trans_region <- vroom::vroom(glue::glue("{tmp_trans_region}.txt"), show_col_types = F)
-    trans_region <- format_gwas(trans_region) |>
-      dplyr::filter(BP >= ld_block$start & BP <= ld_block$stop)
 
     extracted_file <- glue::glue("{study$extracted_location}extracted/{study$ancestry}_{trans_chr}_{trans_bp}.tsv.gz")
     vroom::vroom_write(trans_region, extracted_file)
@@ -233,8 +224,6 @@ extract_trans_regions <- function(extracted_cis_snps, study, p_value_threshold) 
     # message('Missing LD block for ', clumped_snp['SNP'])
     # return()
     # }
-
-    unlink(glue::glue("{tmp_trans_region}.txt"))
 
     extracted_trans_hit <- data.frame(
       chr = as.character(trans_chr),
@@ -251,6 +240,34 @@ extract_trans_regions <- function(extracted_cis_snps, study, p_value_threshold) 
   unlink(glue::glue("{tmp_trans_snps}.txt"))
 
   return(list(snp_data = extracted_trans_snps, clumped_snps = clumped_trans_snps))
+}
+
+#' Every SNP in an LD block for the study's probe. Selecting by SNP position covers the whole block, where --cis-wind
+#' or --snp-wind would cut off any part of a large block outside the window.
+extract_ld_block_for_probe <- function(study, ld_block) {
+  if (nrow(ld_block) != 1) {
+    return(NULL)
+  }
+  tmp_ld_block_region <- withr::local_tempfile()
+  extract_region <- glue::glue(
+    "smr --beqtl-summary {study$study_location} ",
+    "--query 1 ",
+    "--probe {study$probe} ",
+    "--snp-chr {ld_block$chr} ",
+    "--from-snp-kb {floor(ld_block$start / 1000)} ",
+    "--to-snp-kb {ceiling(ld_block$stop / 1000)} ",
+    "--out {tmp_ld_block_region}"
+  )
+  system(extract_region, wait = T, ignore.stdout = T)
+  if (!file.exists(glue::glue("{tmp_ld_block_region}.txt"))) {
+    return(NULL)
+  }
+
+  ld_block_region <- vroom::vroom(glue::glue("{tmp_ld_block_region}.txt"), show_col_types = F) |>
+    format_gwas() |>
+    dplyr::filter(BP >= ld_block$start & BP <= ld_block$stop)
+  unlink(glue::glue("{tmp_ld_block_region}.txt"))
+  return(ld_block_region)
 }
 
 format_gwas <- function(gwas) {

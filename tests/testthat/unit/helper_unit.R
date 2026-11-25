@@ -178,7 +178,8 @@ studies_to_process_row <- function(study_name,
                                    data_type = data_types$phenotype,
                                    probe = NA,
                                    file_type = NA,
-                                   column_names = NA) {
+                                   column_names = NA,
+                                   extract_all_ld_blocks = TRUE) {
   return(data.frame(
     data_type = data_type,
     data_format = data_format,
@@ -202,6 +203,7 @@ studies_to_process_row <- function(study_name,
     heritability = NA,
     heritability_se = NA,
     ensg = NA,
+    extract_all_ld_blocks = extract_all_ld_blocks,
     file_type = file_type,
     column_names = column_names
   ))

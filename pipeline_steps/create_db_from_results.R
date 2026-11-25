@@ -214,50 +214,6 @@ resolve_ids_for_table <- function(table, existing_ids = NULL, join_by) {
   return(table)
 }
 
-# Builds a gene-name -> gene_annotations.id lookup that also resolves HGNC
-# aliases (from gene_info.tsv gene_alias) and bare ENSG ids (for rows that
-# still carry a gene's old ENSG-id display name). Primary symbols always win;
-# an alias that collides with a primary symbol, or that maps to more than one
-# gene, is left unmapped to avoid wrong links. This keeps name-based joins
-# (e.g. study extractions that still carry old symbols such as BVES) pointing
-# at the right gene after gene names are re-synced to current HGNC symbols.
-build_gene_name_lookup <- function(gene_annotations) {
-  symbols <- data.frame(
-    gene_name = gene_annotations$gene,
-    gene_id = gene_annotations$id,
-    stringsAsFactors = FALSE
-  )
-  ensembl_names <- data.frame(
-    gene_name = gene_annotations$ensembl_id,
-    gene_id = gene_annotations$id,
-    stringsAsFactors = FALSE
-  )
-
-  alias_rows <- gene_annotations[
-    !is.na(gene_annotations$gene_alias) & gene_annotations$gene_alias != "",
-  ]
-  if (nrow(alias_rows) > 0) {
-    parts <- strsplit(as.character(alias_rows$gene_alias), "\\s*,\\s*")
-    alias_df <- data.frame(
-      gene_name = trimws(unlist(parts)),
-      gene_id = rep(alias_rows$id, lengths(parts)),
-      stringsAsFactors = FALSE
-    )
-    alias_df <- alias_df[alias_df$gene_name != "", ]
-    # a primary symbol always wins; drop alias names that collide with a symbol
-    alias_df <- alias_df[!alias_df$gene_name %in% symbols$gene_name, ]
-    lookup <- rbind(symbols, ensembl_names, alias_df)
-  } else {
-    lookup <- rbind(symbols, ensembl_names)
-  }
-
-  # drop names that map to more than one gene (ambiguous aliases)
-  n_per_name <- table(lookup$gene_name)
-  lookup <- lookup[lookup$gene_name %in% names(n_per_name)[n_per_name == 1], ]
-  rownames(lookup) <- NULL
-  return(tibble::as_tibble(lookup))
-}
-
 #' Load study_sources rows from summary_stats metadata.csv files.
 #' Keeps per-file citations out of studies_processed; only used when building the DB.
 load_summary_stats_study_sources <- function() {
@@ -310,7 +266,14 @@ load_summary_stats_study_sources <- function() {
 
 load_data_for_studies_db <- function(studies_db, studies_conn) {
   static_sources <- vroom::vroom(file.path("data/study_sources.csv"), show_col_types = F)
-  dynamic_sources <- load_summary_stats_study_sources()
+  # study_list.csv names every summary_stats metadata.csv, so only add the sources of studies in this release
+  released_sources <- vroom::vroom(
+    file.path(args$results_dir, "studies_processed.tsv.gz"),
+    show_col_types = F,
+    col_select = "source"
+  )$source
+  dynamic_sources <- load_summary_stats_study_sources() |>
+    dplyr::filter(source %in% released_sources)
   studies_db$study_sources$data <- dplyr::bind_rows(
     static_sources,
     dplyr::filter(dynamic_sources, !source %in% static_sources$source)

@@ -246,6 +246,22 @@ main <- function() {
       dplyr::filter(study == args$worker_guid) |>
       dplyr::mutate(file = gsub(data_dir, "", file), file_with_lbfs = gsub(data_dir, "", file_with_lbfs))
   } else {
+    # QTL credible sets are labelled cis/trans by distance to their own gene. Studies with no gene position keep
+    # the label from split_susie_result_into_conditional_gwases (distance to the extraction's lead SNP)
+    studies_to_process_file <- pipeline_metadata_file_paths()$studies_to_process
+    if (nrow(finemapped_results) > 0 && file.exists(studies_to_process_file)) {
+      gene_positions <- vroom::vroom(
+        studies_to_process_file,
+        col_types = vroom::cols_only(study_name = "c", data_type = "c", gene = "c", ensg = "c"),
+        show_col_types = FALSE
+      ) |>
+        load_study_gene_positions()
+      finemapped_results <- finemapped_results |>
+        dplyr::left_join(gene_positions, by = c("study" = "study_name")) |>
+        dplyr::mutate(cis_trans = cis_trans_by_gene_distance(cis_trans, chr, bp, gene_chr, gene_start, gene_stop)) |>
+        dplyr::select(-gene_chr, -gene_start, -gene_stop)
+    }
+
     finemapped_results <- dplyr::bind_rows(existing_finemapped_results, finemapped_results) |>
       dplyr::distinct(unique_study_id, .keep_all = TRUE)
   }

@@ -339,6 +339,10 @@ standardise_extracted_gwas <- function(gwas, ld_matrix_info, is_rare_study = F) 
 standardise_alleles <- function(gwas) {
   gwas$EA <- toupper(gwas$EA)
   gwas$OA <- toupper(gwas$OA)
+  # summary_stats files without EAF get it from the reference panel in standardise_extracted_gwas
+  if (!"EAF" %in% colnames(gwas)) {
+    gwas$EAF <- NA_real_
+  }
   columns_to_coerce <- c("EAF", "BETA", "SE")
   gwas <- dplyr::mutate(gwas, dplyr::across(dplyr::all_of(columns_to_coerce), as.numeric))
 

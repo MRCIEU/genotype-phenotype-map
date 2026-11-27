@@ -402,7 +402,10 @@ load_worker_finemapped_studies <- function(ld_block, worker_guid, worker_p_value
       col_types = finemapped_column_types,
       show_col_types = F
     ) |>
-      dplyr::filter(min_p <= min_p_allowed_for_worker & abs(min(worker_guid_bp) - bp) <= bp_range)
+      dplyr::filter(
+        min_p <= min_p_allowed_for_worker &
+          rowSums(abs(outer(bp, worker_guid_bp, "-")) <= bp_range) > 0
+      )
 
     finemapped_studies <- dplyr::bind_rows(finemapped_studies, existing_finemapped_studies) |>
       dplyr::arrange(unique_study_id)

@@ -246,8 +246,8 @@ main <- function() {
       dplyr::filter(study == args$worker_guid) |>
       dplyr::mutate(file = gsub(data_dir, "", file), file_with_lbfs = gsub(data_dir, "", file_with_lbfs))
   } else {
-    # QTL credible sets are labelled cis/trans by distance to their own gene. Studies with no gene position keep
-    # the label from split_susie_result_into_conditional_gwases (distance to the extraction's lead SNP)
+    # Credible sets keep their extraction's cis/trans label from the QTL source, except trans credible sets within
+    # cis_max_distance_from_gene of their own gene, which become cis
     studies_to_process_file <- pipeline_metadata_file_paths()$studies_to_process
     if (nrow(finemapped_results) > 0 && file.exists(studies_to_process_file)) {
       gene_positions <- vroom::vroom(
@@ -545,14 +545,7 @@ split_susie_result_into_conditional_gwases <- function(
     }
     svg_files <- c(svg_files, svg_file)
 
-    # if the new credible set's bp is less than 1Mb from the original bp, mark as cis, otherwise trans
-    credible_set_cis_trans <- study[["cis_trans"]]
-    if (!is.na(credible_set_cis_trans) && credible_set_cis_trans == cis_trans$cis_only &&
-        abs(as.numeric(study[["bp"]]) - new_bp) >= 1000000
-    ) {
-      credible_set_cis_trans <- cis_trans$trans_only
-    }
-    cis_trans_values <- c(cis_trans_values, credible_set_cis_trans)
+    cis_trans_values <- c(cis_trans_values, study[["cis_trans"]])
 
     conditioned_gwas <- dplyr::select(conditioned_gwas, -P, -LBF_LOG_P) |>
       dplyr::select(dplyr::any_of(c("SNP", "CHR", "BP", "BETA", "SE", "EAF", "IMPUTED", "LBF")), dplyr::everything())
@@ -645,7 +638,7 @@ perform_qc <- function(gwas, study, bfile) {
     if (nrow(dentist_to_remove) > 0) {
       message("removing ", nrow(dentist_to_remove), " snps from gwas")
       gwas <- dplyr::filter(gwas, !SNP %in% dentist_to_remove$X1) |>
-        dplyr::select(SNP, RSID, dplyr::everything())
+        dplyr::select(SNP, dplyr::any_of("RSID"), dplyr::everything())
       vroom::vroom_write(gwas, study[["file"]])
 
       dentist_file <- sub(".tsv.gz", "_dentist_removed.tsv", study[["file"]])

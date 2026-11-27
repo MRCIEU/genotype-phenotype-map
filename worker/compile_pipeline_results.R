@@ -62,23 +62,6 @@ compile_results <- function(gwas_info) {
     dplyr::distinct(snp) |>
     dplyr::pull(snp)
 
-  variant_annotations <- data.table::fread(
-    file.path(variant_annotation_dir, "vep_annotations_hg38.tsv.gz"),
-    select = c("snp", "rsid", "display_snp"),
-    showProgress = FALSE,
-    colClasses = list(character = c("snp", "rsid", "display_snp"))
-  ) |>
-    dplyr::mutate(snp = trimws(snp)) |>
-    dplyr::filter(snp %in% all_snps_in_ld_blocks)
-
-  if (nrow(study_extractions) > 0) {
-    study_extractions <- merge(study_extractions, variant_annotations, by = "snp", all.x = TRUE)
-  }
-
-  study_extractions <- study_extractions |>
-    dplyr::select(study, unique_study_id, snp, chr, bp, min_p, ld_block, file, file_with_lbfs)
-  vroom::vroom_write(study_extractions, compiled_study_extractions_file)
-
   coloc_clustered_results_files <- Filter(
     function(file) file.exists(file),
     file.path(ld_block_dirs, ld_block_file_basenames()$clustered)
@@ -107,6 +90,23 @@ compile_results <- function(gwas_info) {
     coloc_clustered_results <- data.table::data.table()
   }
   vroom::vroom_write(coloc_clustered_results, compiled_coloc_clustered_results_file)
+
+  variant_annotations <- data.table::fread(
+    file.path(variant_annotation_dir, "vep_annotations_hg38.tsv.gz"),
+    select = c("snp", "rsid", "display_snp", "flipped"),
+    showProgress = FALSE,
+    colClasses = list(character = c("snp", "rsid", "display_snp"))
+  ) |>
+    dplyr::mutate(snp = trimws(snp)) |>
+    dplyr::filter(snp %in% c(all_snps_in_ld_blocks, coloc_clustered_results$snp))
+
+  if (nrow(study_extractions) > 0) {
+    study_extractions <- merge(study_extractions, variant_annotations, by = "snp", all.x = TRUE)
+  }
+
+  study_extractions <- study_extractions |>
+    dplyr::select(study, unique_study_id, snp, chr, bp, min_p, ld_block, file, file_with_lbfs)
+  vroom::vroom_write(study_extractions, compiled_study_extractions_file)
 
   coloc_pairwise_results_files <- Filter(
     function(file) file.exists(file),
@@ -277,6 +277,12 @@ find_associations_for_coloc_clustered_snps <- function(
   if (nrow(associations) == 0) {
     return(data.frame())
   }
+
+  # Match the main pipeline (create_db_from_results.R): report effects on the non-reference allele
+  flipped_snps <- variant_annotations |>
+    dplyr::filter(flipped) |>
+    dplyr::pull(snp)
+  associations <- flip_alleles(associations, associations$SNP %in% flipped_snps)
 
   # Prefer non-NA effect estimates when deduplicating (unique keeps first row)
   data.table::setorder(associations, study, SNP, BETA, p)

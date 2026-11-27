@@ -587,13 +587,22 @@ build_gene_name_lookup <- function(gene_annotations) {
   return(tibble::as_tibble(lookup))
 }
 
-# A QTL credible set is cis when its lead SNP is within this distance of its own gene's body, otherwise trans
+# A QTL credible set tagged trans becomes cis when its lead SNP is within this distance of its own gene's body
 cis_max_distance_from_gene <- 1000000
 
-#' Gene body (GRCh38, from gene_info.tsv) for each study, matched on ensg first and then on gene symbol or alias,
+#' Gene body (GRCh38, from gene_info.tsv) for each QTL study, matched on ensg first and then on gene symbol or alias,
 #' the same way create_db_from_results.R assigns studies.gene_id. Methylation and gene-less studies get NA.
-#' @param studies data.frame with study_name, data_type, gene and ensg columns
+#' @param studies data.frame with study_name and data_type columns, and gene and ensg columns if any study has them
 load_study_gene_positions <- function(studies) {
+  # only QTLs have a gene, and a batch without BESD studies has no ensg column
+  studies <- dplyr::filter(studies, data_type %in% qtl_data_types)
+  if (!"gene" %in% colnames(studies)) {
+    studies <- dplyr::mutate(studies, gene = NA_character_)
+  }
+  if (!"ensg" %in% colnames(studies)) {
+    studies <- dplyr::mutate(studies, ensg = NA_character_)
+  }
+
   gene_info <- vroom::vroom(file.path(variant_annotation_dir, "gene_info.tsv"), show_col_types = FALSE) |>
     dplyr::select(ensembl_id, gene, gene_alias, chr, start, stop)
   name_lookup <- gene_info |>
@@ -620,12 +629,13 @@ load_study_gene_positions <- function(studies) {
   return(gene_positions)
 }
 
-#' cis if bp is within cis_max_distance_from_gene of the gene body, trans otherwise (including another chromosome).
-#' Rows with no current label (non-QTL studies) or no gene position keep their current label.
+#' A trans credible set becomes cis if bp is within cis_max_distance_from_gene of the gene body.
+#' cis labels from the QTL source are kept, however far from the gene. Rows with no current label (non-QTL studies)
+#' or no gene position keep their current label.
 cis_trans_by_gene_distance <- function(current_cis_trans, chr, bp, gene_chr, gene_start, gene_stop) {
   distance_from_gene <- pmax(gene_start - bp, bp - gene_stop, 0)
   is_cis <- as.character(chr) == as.character(gene_chr) & distance_from_gene <= cis_max_distance_from_gene
   new_cis_trans <- ifelse(is_cis, cis_trans$cis_only, cis_trans$trans_only)
-  keep_current <- is.na(current_cis_trans) | is.na(gene_chr) | is.na(bp)
+  keep_current <- is.na(current_cis_trans) | current_cis_trans == cis_trans$cis_only | is.na(gene_chr) | is.na(bp)
   return(ifelse(keep_current, current_cis_trans, new_cis_trans))
 }

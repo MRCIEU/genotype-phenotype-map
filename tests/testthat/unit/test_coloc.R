@@ -150,3 +150,112 @@ test_that("coloc: blocks that were not updated, or have nothing finemapped, are 
   expect_step_succeeded(result, paths$coloc_complete)
   expect_false(file.exists(paths$coloc_pairwise))
 })
+
+worker_guid <- "upload_2"
+compare_guid <- "upload_1"
+
+upload_id <- function(guid) {
+  return(paste0(guid, "_", fixture_block, "_1"))
+}
+
+as_upload <- function(rows, guid) {
+  return(dplyr::mutate(rows, study = guid, unique_study_id = upload_id(guid)))
+}
+
+#' The worker's signal is study_a's 2nd signal, >50kb from everything else. The compare upload's signal is study_a's
+#' 1st signal, which study_b colocalises with and study_c sits next to
+worker_fixture_rows <- function() {
+  fixture <- finemapped_fixture_rows()
+  return(list(
+    worker = as_upload(dplyr::filter(fixture, unique_study_id == unique_id("study_a", 2)), worker_guid),
+    compare = as_upload(dplyr::filter(fixture, unique_study_id == unique_id("study_a", 1)), compare_guid),
+    existing = dplyr::filter(fixture, study %in% c("study_b", "study_c"))
+  ))
+}
+
+#' Lays out a worker run: the worker's and the compare upload's finemapped studies under gwas_upload/, the existing
+#' studies in the main pipeline block, and the worker's updated LD blocks file
+local_worker_block <- function(worker_min_p = NULL) {
+  main_paths <- local_block()
+  rows <- worker_fixture_rows()
+  if (!is.null(worker_min_p)) rows$worker$min_p <- worker_min_p
+  vroom::vroom_write(rows$existing, main_paths$finemapped_studies)
+
+  worker_paths <- gwas_upload_ld_block_file_paths(worker_guid, fixture_block)
+  compare_paths <- gwas_upload_ld_block_file_paths(compare_guid, fixture_block)
+  for (upload_paths in list(worker_paths, compare_paths)) {
+    dir.create(upload_paths$ld_block_data, recursive = TRUE, showWarnings = FALSE)
+  }
+  vroom::vroom_write(rows$worker, worker_paths$finemapped_studies)
+  vroom::vroom_write(rows$compare, compare_paths$finemapped_studies)
+
+  # Same string the worker builds in update_directories_for_worker, as the coloc step matches data_dir exactly
+  worker_metadata_dir <- glue::glue("{gwas_upload_dir}pipeline_metadata/gwas_upload/{worker_guid}/")
+  dir.create(worker_metadata_dir, recursive = TRUE, showWarnings = FALSE)
+  worker_ld_block_data_dir <- glue::glue("{gwas_upload_dir}ld_blocks/gwas_upload/{worker_guid}/")
+  updated_ld_blocks <- read_tsv(pipeline_metadata_file_paths()$updated_ld_blocks) |>
+    dplyr::mutate(data_dir = paste0(worker_ld_block_data_dir, ld_block))
+  vroom::vroom_write(
+    updated_ld_blocks,
+    file.path(worker_metadata_dir, basename(pipeline_metadata_file_paths()$updated_ld_blocks))
+  )
+  return(list(worker = worker_paths, compare = compare_paths))
+}
+
+run_worker_coloc <- function(paths) {
+  return(run_coloc(
+    paths$worker,
+    "--worker_guid", worker_guid,
+    "--worker_p_value_threshold", lowest_p_value_threshold,
+    "--gwas_upload_ids_to_compare", compare_guid
+  ))
+}
+
+test_that("coloc (worker): existing studies near a compare upload's signal are compared, even far from the worker", {
+  paths <- local_worker_block()
+
+  result <- run_worker_coloc(paths)
+  expect_step_succeeded(result, paths$worker$coloc_complete)
+
+  # Only pairs with an upload in them: the worker is too far from anything, study_b x study_c involves no upload
+  coloc_results <- read_coloc(paths$worker)
+  expect_equal(nrow(coloc_results), 2)
+  expect_gt(find_pair(coloc_results, upload_id(compare_guid), unique_id("study_b"))$h4, 0.8)
+  expect_lt(find_pair(coloc_results, upload_id(compare_guid), unique_id("study_c"))$h4, 0.2)
+
+  worker_finemapped <- read_tsv(paths$worker$finemapped_studies, col_types = finemapped_column_types)
+  expect_setequal(worker_finemapped$study, c(worker_guid, compare_guid, "study_b", "study_c"))
+})
+
+test_that("coloc (worker): blocks where the worker has no signal skip the compare uploads", {
+  paths <- local_worker_block(worker_min_p = 0.01)
+
+  result <- run_worker_coloc(paths)
+  expect_step_succeeded(result, paths$worker$coloc_complete)
+  expect_true(any(grepl("Nothing to coloc", result$output)))
+  expect_false(file.exists(paths$worker$coloc_pairwise))
+})
+
+test_that("coloc (worker): a compare upload's own pairs are reused, and only for studies loaded in this run", {
+  paths <- local_worker_block()
+  compare_own_pairs <- data.frame(
+    unique_study_a = c(unique_id("study_b"), unique_id("study_gone")),
+    study_a = c("study_b", "study_gone"),
+    unique_study_b = upload_id(compare_guid),
+    study_b = compare_guid,
+    bp_distance = 0, ignore = FALSE, false_positive = FALSE, false_negative = FALSE,
+    nsnps = 1254, h4 = 0.123, PP.H4.abf = 0.123, ld_block = fixture_block
+  )
+  vroom::vroom_write(compare_own_pairs, paths$compare$coloc_pairwise)
+
+  result <- run_worker_coloc(paths)
+  expect_step_succeeded(result, paths$worker$coloc_complete)
+  expect_true(any(grepl(glue::glue("Reused 1 coloc pairs from compare upload {compare_guid}"), result$output)))
+  expect_true(any(grepl("Found 1 study pairs to coloc", result$output)))
+
+  coloc_results <- read_coloc(paths$worker)
+  expect_equal(nrow(coloc_results), 2)
+  expect_equal(find_pair(coloc_results, upload_id(compare_guid), unique_id("study_b"))$h4, 0.123)
+  expect_lt(find_pair(coloc_results, upload_id(compare_guid), unique_id("study_c"))$h4, 0.2)
+  expect_false(any(coloc_results$study_a == "study_gone" | coloc_results$study_b == "study_gone", na.rm = TRUE))
+})

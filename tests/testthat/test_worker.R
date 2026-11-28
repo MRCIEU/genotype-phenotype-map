@@ -103,6 +103,42 @@ test_that("Pipeline worker runs for TSV file", {
     any(compiled_associations$study_name == study_to_compare),
     info = "Compiled associations file should contain the study name to compare"
   )
+
+  compare_updates <- jsonlite::fromJSON(
+    glue::glue("{extracted_study_dir}/compiled_compare_updates.json"),
+    simplifyDataFrame = TRUE
+  )
+  expect_equal(compare_updates$guid, study_to_compare, info = "Compare updates should have one entry per compare guid")
+  compare_update <- list(
+    ld_blocks = compare_updates$ld_blocks[[1]],
+    coloc_pairs = compare_updates$coloc_pairs[[1]],
+    coloc_groups = compare_updates$coloc_groups[[1]],
+    associations = compare_updates$associations[[1]]
+  )
+  expect_true(ld_block_of_interest %in% compare_update$ld_blocks, info = "Compare update should cover the test block")
+  expect_true(nrow(compare_update$coloc_groups) > 0, info = "Compare update should have coloc groups")
+  expect_true(nrow(compare_update$coloc_pairs) > 0, info = "Compare update should have coloc pairs")
+  expect_true(nrow(compare_update$associations) > 0, info = "Compare update should have associations")
+  expect_true(
+    all(
+      startsWith(compare_update$coloc_pairs$unique_study_id_a, study_to_compare) |
+        startsWith(compare_update$coloc_pairs$unique_study_id_b, study_to_compare)
+    ),
+    info = "Every compare update coloc pair should involve the compared upload"
+  )
+
+  group_members <- function(groups) {
+    members <- groups |>
+      dplyr::group_by(ld_block, coloc_group_id) |>
+      dplyr::summarise(members = paste(sort(unique_study_id), collapse = ","), .groups = "drop")
+    return(members)
+  }
+  own_groups <- group_members(compiled_coloc_clustered_results)
+  compare_groups <- group_members(compare_update$coloc_groups)
+  shared_own <- own_groups$members[grepl(study_to_compare, own_groups$members, fixed = TRUE)]
+  shared_compare <- compare_groups$members[grepl(gwas_info$metadata$guid, compare_groups$members, fixed = TRUE)]
+  expect_true(length(shared_own) > 0, info = "Some coloc groups should contain both uploads")
+  expect_setequal(shared_compare, shared_own)
 })
 
 test_that("Pipeline worker runs for VCF file", {

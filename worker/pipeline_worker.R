@@ -748,6 +748,9 @@ send_update_gwas_upload <- function(gwas_info, success, failure_reason, results 
       coloc_groups = results$coloc_clustered_results,
       associations = results$associations
     )
+    if (length(results$compare_updates) > 0) {
+      put_body$compare_updates <- results$compare_updates
+    }
     if (!is.null(message) && nzchar(message)) {
       put_body$message <- message
     }

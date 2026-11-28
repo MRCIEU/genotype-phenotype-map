@@ -114,6 +114,29 @@ main <- function() {
 
   finemapped_studies <- dplyr::arrange(finemapped_studies, unique_study_id)
 
+  # Reuse compare uploads' own coloc results, so only pairs new to this run are computed
+  if (!is.na(args$worker_guid)) {
+    for (compare_guid in gwas_upload_ids_to_compare) {
+      compare_coloc_file <- gwas_upload_ld_block_file_paths(compare_guid, args$ld_block)$coloc_pairwise
+      if (!file.exists(compare_coloc_file)) next
+
+      compare_coloc <- vroom::vroom(
+        compare_coloc_file,
+        col_types = coloc_pairwise_results_column_types,
+        show_col_types = FALSE
+      ) |>
+        dplyr::filter(
+          unique_study_a %in% finemapped_studies$unique_study_id &
+            unique_study_b %in% finemapped_studies$unique_study_id
+        )
+      coloc_results <- dplyr::bind_rows(coloc_results, compare_coloc) |>
+        dplyr::distinct(unique_study_a, unique_study_b, .keep_all = TRUE)
+      message(glue::glue(
+        "{args$ld_block}: Reused {nrow(compare_coloc)} coloc pairs from compare upload {compare_guid}"
+      ))
+    }
+  }
+
   study_pairs <- get_study_pairs_to_coloc(
     finemapped_studies,
     coloc_results,
@@ -393,22 +416,8 @@ load_worker_finemapped_studies <- function(ld_block, worker_guid, worker_p_value
   finemapped_studies <- vroom::vroom(finemapped_file, col_types = finemapped_column_types, show_col_types = F) |>
     dplyr::filter(study == worker_guid) |>
     dplyr::filter(min_p <= worker_p_value_threshold)
-  worker_guid_bp <- finemapped_studies$bp[finemapped_studies$study == worker_guid]
-
-  existing_finemapped_studies_file <- main_pipeline_ld_block_file_paths(ld_block)$finemapped_studies
-  if (file.exists(existing_finemapped_studies_file)) {
-    existing_finemapped_studies <- vroom::vroom(
-      existing_finemapped_studies_file,
-      col_types = finemapped_column_types,
-      show_col_types = F
-    ) |>
-      dplyr::filter(
-        min_p <= min_p_allowed_for_worker &
-          rowSums(abs(outer(bp, worker_guid_bp, "-")) <= bp_range) > 0
-      )
-
-    finemapped_studies <- dplyr::bind_rows(finemapped_studies, existing_finemapped_studies) |>
-      dplyr::arrange(unique_study_id)
+  if (nrow(finemapped_studies) == 0) {
+    return(finemapped_studies)
   }
 
   for (compare_guid in compare_guids) {
@@ -435,6 +444,24 @@ load_worker_finemapped_studies <- function(ld_block, worker_guid, worker_p_value
         "{ld_block}: Added {nrow(compare_finemapped)} finemapped studies from compare upload {compare_guid}"
       ))
     }
+  }
+
+  # Existing partners near any upload signal (worker or compare), so compare uploads keep their own partners
+  upload_bp <- finemapped_studies$bp
+  existing_finemapped_studies_file <- main_pipeline_ld_block_file_paths(ld_block)$finemapped_studies
+  if (file.exists(existing_finemapped_studies_file)) {
+    existing_finemapped_studies <- vroom::vroom(
+      existing_finemapped_studies_file,
+      col_types = finemapped_column_types,
+      show_col_types = F
+    ) |>
+      dplyr::filter(
+        min_p <= min_p_allowed_for_worker &
+          rowSums(abs(outer(bp, upload_bp, "-")) <= bp_range) > 0
+      )
+
+    finemapped_studies <- dplyr::bind_rows(finemapped_studies, existing_finemapped_studies) |>
+      dplyr::arrange(unique_study_id)
   }
 
   return(finemapped_studies)

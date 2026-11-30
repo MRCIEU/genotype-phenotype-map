@@ -19,4 +19,5 @@ cis*,splice_variant,interval,besd,interval_sqtl,/local-scratch/data/hg38/interva
 trans*,gene_expression,interval,besd,none,/local-scratch/data/hg38/interval-eQTL,EUR,GRCh38,1.5e-4,common,json,sparse,TRUE,FALSE
 trans*,splice_variant,interval,besd,interval_sqtl,/local-scratch/data/hg38/interval-sQTL,EUR,GRCh38,1.5e-4,common,json,sparse,TRUE,FALSE
 *,protein,decode,besd,none,/local-scratch/data/hg38/decode,EUR,GRCh38,1.5e-4,common,json,dense,TRUE,FALSE
+Liver-chr*,gene_expression,broadaway,besd,none,/local-scratch/data/hg38/Broadaway-eQTL,EUR,GRCh38,1.5e-4,common,json,dense,FALSE,FALSE
 ^skin-consortium-*,phenotype,skin_consortium,summary_stats,none,/local-scratch/data/hg38/skin-consortium,EUR,GRCh38,1.5e-4,common,csv,dense,FALSE,FALSE

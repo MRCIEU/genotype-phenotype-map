@@ -438,11 +438,14 @@ load_data_for_studies_db <- function(studies_db, studies_conn) {
     dplyr::rename_with(tolower) |>
     format_rare_results(studies_db)
 
-  studies_db <- format_pleiotropy_scores(studies_db)
-
   studies_db <- load_pathway_tables(studies_db)
 
-  lapply(studies_db, \(table) DBI::dbAppendTable(studies_conn, table$name, table$data))
+  # Pleiotropy tables are populated after high LD variants are merged, so they use the final coloc_groups variant ids
+  pleiotropy_tables <- c("variant_pleiotropy", "gene_pleiotropy")
+  lapply(
+    studies_db[!names(studies_db) %in% pleiotropy_tables],
+    \(table) DBI::dbAppendTable(studies_conn, table$name, table$data)
+  )
 
   return(studies_db)
 }
@@ -1038,6 +1041,10 @@ match_causal_snps_in_high_ld <- function(ld_conn, studies_conn, studies_db) {
   DBI::dbExecute(studies_conn, "DROP TABLE coloc_groups")
   DBI::dbExecute(studies_conn, studies_db$coloc_groups$query)
   DBI::dbAppendTable(studies_conn, "coloc_groups", studies_db$coloc_groups$data)
+
+  studies_db <- format_pleiotropy_scores(studies_db)
+  DBI::dbAppendTable(studies_conn, "variant_pleiotropy", studies_db$variant_pleiotropy$data)
+  DBI::dbAppendTable(studies_conn, "gene_pleiotropy", studies_db$gene_pleiotropy$data)
 
   return(studies_db)
 }

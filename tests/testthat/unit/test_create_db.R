@@ -260,6 +260,42 @@ test_that("create_db: pleiotropy scores are split by genome wide significance an
   expect_equal(variant$distinct_protein_coding_genes_cis_trans_all, 2)
 })
 
+test_that("create_db: pleiotropy scores follow coloc groups whose variants are merged for being in high LD", {
+  lead_snp <- "1:1237752_C_T"
+  block <- "EUR/1/1170341-1730405"
+  block_paths <- ld_block_file_paths(block)
+  vars <- read_tsv(block_paths$ld_matrix_vars, col_names = "snp", delim = " ")$snp
+  ld_matrix <- as.matrix(read_tsv(block_paths$ld_matrix_vcor, col_names = FALSE, altrep = FALSE))
+  baseline_snps <- db_query(baseline_studies_db, "SELECT snp FROM variant_annotations")$snp
+  lead_r <- ld_matrix[match(lead_snp, vars), ]
+  partners <- setdiff(vars[abs(lead_r) >= 0.996], lead_snp)
+  partners <- intersect(partners, baseline_snps)
+  skip_if(length(partners) == 0, "no variant in the fixture block is in r2 >= 0.99 LD with the coloc group variant")
+
+  # a second coloc group, with the same studies, at a variant in high LD with the first group's variant
+  scenario_dir <- prepare_results("pleiotropy_merged_variants", edits = list(
+    coloc_clustered_results = function(results) {
+      second_group <- results
+      second_group$coloc_group_id <- as.character(max(as.integer(results$coloc_group_id)) + 1)
+      second_group$snp <- partners[1]
+      return(dplyr::bind_rows(results, second_group))
+    }
+  ))
+  result <- run_create_db(scenario_dir)
+  expect_step_succeeded(result, file.path(scenario_dir, "create_dbs_done"))
+  studies_db_file <- db_path(scenario_dir, "studies")
+
+  # both groups now sit on the one representative variant
+  coloc_groups <- db_query(studies_db_file, "SELECT * FROM coloc_groups")
+  expect_equal(length(unique(coloc_groups$coloc_group_id)), 2)
+  expect_equal(length(unique(coloc_groups$variant_id)), 1)
+
+  # pleiotropy is scored on the merged variant only, with no rows left behind for the variants merged into it
+  variant_pleiotropy <- db_query(studies_db_file, "SELECT * FROM variant_pleiotropy")
+  expect_equal(variant_pleiotropy$variant_id, unique(coloc_groups$variant_id))
+  expect_equal(variant_pleiotropy$distinct_protein_coding_genes_cis_trans_all, 2)
+})
+
 test_that("create_db: without KEGG or STRING files the pathway tables are empty", {
   expect_equal(db_query(baseline_studies_db, "SELECT count(*) AS n FROM pathway_mappings")$n, 0)
   expect_equal(db_query(baseline_studies_db, "SELECT count(*) AS n FROM pathway_sizes")$n, 0)

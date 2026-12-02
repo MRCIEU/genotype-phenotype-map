@@ -6,6 +6,7 @@
 #' * compiled_coloc_clustered_results.tsv
 #' * compiled_associations.tsv
 #' * gwas_with_lbfs.tsv.gz
+#' * compiled_compare_updates.json (each compared upload's view of this run, so the API can update it too)
 #'
 #' The files are written to the extracted_study_dir directory and also uploaded to the Oracle bucket.
 #'
@@ -20,6 +21,7 @@ compile_results <- function(gwas_info) {
   compiled_coloc_clustered_results_file <- glue::glue("{extracted_study_dir}/compiled_coloc_clustered_results.tsv")
   compiled_associations_file <- glue::glue("{extracted_study_dir}/compiled_associations.tsv")
   lbfs_concatenated_file <- glue::glue("{extracted_study_dir}/gwas_with_lbfs.tsv.gz")
+  compiled_compare_updates_file <- glue::glue("{extracted_study_dir}/compiled_compare_updates.json")
 
   finemapped_studies_files <- Filter(
     function(file) file.exists(file),
@@ -62,74 +64,33 @@ compile_results <- function(gwas_info) {
     dplyr::distinct(snp) |>
     dplyr::pull(snp)
 
-  variant_annotations <- data.table::fread(
-    file.path(variant_annotation_dir, "vep_annotations_hg38.tsv.gz"),
-    select = c("snp", "rsid", "display_snp"),
-    showProgress = FALSE,
-    colClasses = list(character = c("snp", "rsid", "display_snp"))
-  ) |>
-    dplyr::mutate(snp = trimws(snp)) |>
-    dplyr::filter(snp %in% all_snps_in_ld_blocks)
-
-  if (nrow(study_extractions) > 0) {
-    study_extractions <- merge(study_extractions, variant_annotations, by = "snp", all.x = TRUE)
-  }
-
-  study_extractions <- study_extractions |>
-    dplyr::select(study, unique_study_id, snp, chr, bp, min_p, ld_block, file, file_with_lbfs)
-  vroom::vroom_write(study_extractions, compiled_study_extractions_file)
-
   coloc_clustered_results_files <- Filter(
     function(file) file.exists(file),
     file.path(ld_block_dirs, ld_block_file_basenames()$clustered)
   )
   if (length(coloc_clustered_results_files) > 0) {
-    coloc_clustered_results <- lapply(coloc_clustered_results_files, function(file) {
+    all_coloc_clustered_results <- lapply(coloc_clustered_results_files, function(file) {
       return(data.table::fread(file, showProgress = FALSE))
     }) |>
       data.table::rbindlist(fill = TRUE)
-
-    if (nrow(coloc_clustered_results) > 0) {
-      worker_unique_study_ids <- study_extractions$unique_study_id
-      components_with_worker <- coloc_clustered_results |>
-        dplyr::filter(unique_study_id %in% worker_unique_study_ids) |>
-        dplyr::distinct(ld_block, component)
-      coloc_clustered_results <- coloc_clustered_results |>
-        dplyr::inner_join(components_with_worker, by = c("ld_block", "component")) |>
-        dplyr::group_by(ld_block, component) |>
-        dplyr::mutate(coloc_group_id = dplyr::cur_group_id()) |>
-        dplyr::ungroup() |>
-        dplyr::arrange(coloc_group_id) |>
-        dplyr::select(unique_study_id, coloc_group_id, snp, ld_block, h4_connectedness, h3_connectedness) |>
-        data.table::as.data.table()
-    }
   } else {
-    coloc_clustered_results <- data.table::data.table()
+    all_coloc_clustered_results <- data.table::data.table()
   }
-  vroom::vroom_write(coloc_clustered_results, compiled_coloc_clustered_results_file)
 
+  # Only this run's block dirs: compare uploads' own pairwise results are seeded into them by the coloc step
   coloc_pairwise_results_files <- Filter(
     function(file) file.exists(file),
     file.path(ld_block_dirs, ld_block_file_basenames()$coloc_pairwise)
   )
-  if (length(compare_guids) > 0) {
-    ld_blocks <- sub(paste0("^", ld_block_data_dir), "", ld_block_dirs)
-    compare_pairwise_files <- as.character(outer(
-      compare_guids,
-      ld_blocks,
-      function(guid, block) {
-        return(gwas_upload_ld_block_file_paths(guid, block)$coloc_pairwise)
-      }
-    ))
-    coloc_pairwise_results_files <- c(coloc_pairwise_results_files, Filter(file.exists, compare_pairwise_files))
-  }
-
+  view_guids <- c(gwas_info$metadata$guid, compare_guids)
   if (length(coloc_pairwise_results_files) > 0) {
-    coloc_pairwise_results <- lapply(coloc_pairwise_results_files, function(file) {
+    all_coloc_pairwise_results <- lapply(coloc_pairwise_results_files, function(file) {
       cp_result <- data.table::fread(file, showProgress = FALSE) |>
-        dplyr::filter(study_a == gwas_info$metadata$guid | study_b == gwas_info$metadata$guid) |>
+        dplyr::filter(study_a %in% view_guids | study_b %in% view_guids) |>
         dplyr::filter(PP.H4.abf >= posterior_prob_threshold_minimum & ignore == FALSE) |>
         dplyr::select(
+          study_a,
+          study_b,
           unique_study_a,
           unique_study_b,
           PP.H3.abf,
@@ -142,16 +103,59 @@ compile_results <- function(gwas_info) {
       return(cp_result)
     }) |>
       data.table::rbindlist(fill = TRUE)
-
-    if (nrow(coloc_pairwise_results) > 0) {
-      data.table::setnames(coloc_pairwise_results,
-        old = c("unique_study_a", "unique_study_b", "PP.H3.abf", "PP.H4.abf"),
-        new = c("unique_study_id_a", "unique_study_id_b", "h3", "h4")
-      )
-    }
   } else {
-    coloc_pairwise_results <- data.table::data.table()
+    all_coloc_pairwise_results <- data.table::data.table()
   }
+
+  own_view <- select_results_for_guid(
+    gwas_info$metadata$guid,
+    all_finemapped_studies,
+    all_coloc_clustered_results,
+    all_coloc_pairwise_results
+  )
+  coloc_clustered_results <- own_view$coloc_clustered_results
+  coloc_pairwise_results <- own_view$coloc_pairwise_results
+  vroom::vroom_write(coloc_clustered_results, compiled_coloc_clustered_results_file)
+
+  # A compare upload's view replaces its results only in blocks where both it and this upload have signals
+  worker_ld_blocks <- unique(study_extractions$ld_block)
+  compare_views <- lapply(compare_guids, function(compare_guid) {
+    compare_ld_blocks <- character(0)
+    if (nrow(all_finemapped_studies) > 0) {
+      compare_ld_blocks <- all_finemapped_studies |>
+        dplyr::filter(study == compare_guid & ld_block %in% worker_ld_blocks) |>
+        dplyr::distinct(ld_block) |>
+        dplyr::pull(ld_block)
+    }
+    compare_view <- select_results_for_guid(
+      compare_guid,
+      all_finemapped_studies,
+      all_coloc_clustered_results,
+      all_coloc_pairwise_results,
+      ld_blocks = compare_ld_blocks
+    )
+    compare_view$ld_blocks <- compare_ld_blocks
+    return(compare_view)
+  })
+
+  compare_clustered_snps <- unlist(lapply(compare_views, function(view) view$coloc_clustered_results$snp))
+  variant_annotations <- data.table::fread(
+    file.path(variant_annotation_dir, "vep_annotations_hg38.tsv.gz"),
+    select = c("snp", "rsid", "display_snp", "flipped"),
+    showProgress = FALSE,
+    colClasses = list(character = c("snp", "rsid", "display_snp"))
+  ) |>
+    dplyr::mutate(snp = trimws(snp)) |>
+    dplyr::filter(snp %in% c(all_snps_in_ld_blocks, coloc_clustered_results$snp, compare_clustered_snps))
+
+  if (nrow(study_extractions) > 0) {
+    study_extractions <- merge(study_extractions, variant_annotations, by = "snp", all.x = TRUE)
+  }
+
+  study_extractions <- study_extractions |>
+    dplyr::select(study, unique_study_id, snp, chr, bp, min_p, ld_block, file, file_with_lbfs)
+  vroom::vroom_write(study_extractions, compiled_study_extractions_file)
+
   vroom::vroom_write(coloc_pairwise_results, compiled_coloc_pairwise_results_file)
 
   concatenate_file_with_lbfs(gwas_info, study_extractions)
@@ -165,11 +169,102 @@ compile_results <- function(gwas_info) {
 
   vroom::vroom_write(associations, compiled_associations_file)
 
+  compare_updates <- lapply(seq_along(compare_guids), function(i) {
+    compare_view <- compare_views[[i]]
+    compare_associations <- find_associations_for_coloc_clustered_snps(
+      gwas_info,
+      compare_view$coloc_clustered_results,
+      all_finemapped_studies,
+      variant_annotations
+    )
+    return(list(
+      guid = compare_guids[i],
+      ld_blocks = I(compare_view$ld_blocks),
+      coloc_pairs = compare_view$coloc_pairwise_results,
+      coloc_groups = compare_view$coloc_clustered_results,
+      associations = compare_associations
+    ))
+  })
+  jsonlite::write_json(
+    compare_updates,
+    compiled_compare_updates_file,
+    auto_unbox = TRUE,
+    na = "null",
+    digits = NA
+  )
+
   return(list(
     coloc_pairwise_results = coloc_pairwise_results,
     study_extractions = study_extractions,
     coloc_clustered_results = coloc_clustered_results,
-    associations = associations
+    associations = associations,
+    compare_updates = compare_updates
+  ))
+}
+
+#' Select one upload's view of this run's coloc results
+#'
+#' Used for this upload and for each upload it is compared with, so all of them see the same groups and pairs.
+#'
+#' @param guid The upload GUID whose view to select.
+#' @param all_finemapped_studies All finemapped studies loaded for this run.
+#' @param all_coloc_clustered_results Unfiltered clustered results from this run's LD blocks.
+#' @param all_coloc_pairwise_results Pairwise results from this run's LD blocks (with study_a/study_b columns).
+#' @param ld_blocks Optional LD blocks to restrict the view to.
+#' @return A list with coloc_clustered_results and coloc_pairwise_results.
+select_results_for_guid <- function(
+  guid,
+  all_finemapped_studies,
+  all_coloc_clustered_results,
+  all_coloc_pairwise_results,
+  ld_blocks = NULL
+) {
+  coloc_clustered_results <- data.table::data.table()
+  if (nrow(all_coloc_clustered_results) > 0 && nrow(all_finemapped_studies) > 0) {
+    guid_unique_study_ids <- all_finemapped_studies |>
+      dplyr::filter(study == guid) |>
+      dplyr::pull(unique_study_id)
+    components_with_guid <- all_coloc_clustered_results |>
+      dplyr::filter(unique_study_id %in% guid_unique_study_ids) |>
+      dplyr::distinct(ld_block, component)
+    if (!is.null(ld_blocks)) {
+      components_with_guid <- components_with_guid |> dplyr::filter(ld_block %in% ld_blocks)
+    }
+    coloc_clustered_results <- all_coloc_clustered_results |>
+      dplyr::inner_join(components_with_guid, by = c("ld_block", "component")) |>
+      dplyr::group_by(ld_block, component) |>
+      dplyr::mutate(coloc_group_id = dplyr::cur_group_id()) |>
+      dplyr::ungroup() |>
+      dplyr::arrange(coloc_group_id) |>
+      dplyr::select(unique_study_id, coloc_group_id, snp, ld_block, h4_connectedness, h3_connectedness) |>
+      data.table::as.data.table()
+  }
+
+  coloc_pairwise_results <- data.table::data.table()
+  if (nrow(all_coloc_pairwise_results) > 0) {
+    coloc_pairwise_results <- all_coloc_pairwise_results |>
+      dplyr::filter(study_a == guid | study_b == guid)
+    if (!is.null(ld_blocks)) {
+      coloc_pairwise_results <- coloc_pairwise_results |> dplyr::filter(ld_block %in% ld_blocks)
+    }
+    coloc_pairwise_results <- coloc_pairwise_results |>
+      dplyr::distinct(unique_study_a, unique_study_b, .keep_all = TRUE) |>
+      dplyr::select(
+        unique_study_id_a = unique_study_a,
+        unique_study_id_b = unique_study_b,
+        h3 = PP.H3.abf,
+        h4 = PP.H4.abf,
+        ld_block,
+        false_positive,
+        false_negative,
+        ignore
+      ) |>
+      data.table::as.data.table()
+  }
+
+  return(list(
+    coloc_clustered_results = coloc_clustered_results,
+    coloc_pairwise_results = coloc_pairwise_results
   ))
 }
 
@@ -277,6 +372,12 @@ find_associations_for_coloc_clustered_snps <- function(
   if (nrow(associations) == 0) {
     return(data.frame())
   }
+
+  # Match the main pipeline (create_db_from_results.R): report effects on the non-reference allele
+  flipped_snps <- variant_annotations |>
+    dplyr::filter(flipped) |>
+    dplyr::pull(snp)
+  associations <- flip_alleles(associations, associations$SNP %in% flipped_snps)
 
   # Prefer non-NA effect estimates when deduplicating (unique keeps first row)
   data.table::setorder(associations, study, SNP, BETA, p)

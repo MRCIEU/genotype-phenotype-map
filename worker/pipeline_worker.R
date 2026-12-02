@@ -414,6 +414,7 @@ verify_gwas_data <- function(gwas_info, gwas) {
   n_before <- nrow(gwas)
 
   drop <- is.na(gwas$CHR) | is.na(gwas$BP) | is.na(gwas$P) | (!is.na(gwas$P) & (gwas$P < 0 | gwas$P > 1))
+  drop <- drop | is.na(gwas$EA) | gwas$EA == "" | is.na(gwas$OA) | gwas$OA == ""
 
   if (has_beta) {
     drop <- drop | is.na(gwas$BETA) | gwas$BETA == Inf | gwas$BETA == -Inf
@@ -435,7 +436,7 @@ verify_gwas_data <- function(gwas_info, gwas) {
   if (nrow(gwas) == 0) {
     err_detail <- paste(
       c(
-        "CHR, BP, and P-value",
+        "CHR, BP, EA, OA, and P-value",
         if (has_beta) "SE",
         if ("EAF" %in% colnames(gwas)) "EAF"
       ),
@@ -747,6 +748,9 @@ send_update_gwas_upload <- function(gwas_info, success, failure_reason, results 
       coloc_groups = results$coloc_clustered_results,
       associations = results$associations
     )
+    if (length(results$compare_updates) > 0) {
+      put_body$compare_updates <- results$compare_updates
+    }
     if (!is.null(message) && nzchar(message)) {
       put_body$message <- message
     }

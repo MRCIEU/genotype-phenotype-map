@@ -14,7 +14,8 @@ r_files <- list.files(
 
 # Exclude certain directories
 exclude_dirs <- c(
-  "docs"
+  "docs",
+  "scripts/analysis/sparse_coloc_threshold/"
 )
 
 # Filter out excluded directories

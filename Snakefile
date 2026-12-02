@@ -12,6 +12,7 @@ RESULTS_DIR = os.getenv('RESULTS_DIR')
 
 PIPELINE_VERSION = os.getenv('PIPELINE_VERSION') or 'current'
 BLOCK_LIST = os.getenv('BLOCK_LIST') or ''
+ALLOW_LIST = os.getenv('ALLOW_LIST') or ''
 
 PIPELINE_METADATA = DATA_DIR + 'pipeline_metadata/'
 STUDY_DIR = DATA_DIR + 'study/'
@@ -74,10 +75,17 @@ ld_db_file = _under_version('ld.db')
 gwas_upload_db_file = _under_version('gwas_upload.db')
 create_dbs_done_file = _under_version('create_dbs_done')
 
+latest_results_dir = os.path.join(RESULTS_DIR.rstrip(os.sep), 'latest')
+latest_results_updated_file = _under_version('latest_results_updated')
+
 backup_done_file = _under_version('backup_done')
 sync_done_file = _under_version('sync_done')
 
 block_list_arg = f' --block_list {shlex.quote(BLOCK_LIST)}' if BLOCK_LIST else ''
+# allow list only cuts the compiled release; per-block steps keep every partner study in view
+allow_list_arg = f' --allow_list {shlex.quote(ALLOW_LIST)}' if ALLOW_LIST else ''
+# only the main (current) release updates latest/, which compile_results reads as its base
+latest_results_targets = [latest_results_updated_file] if PIPELINE_VERSION == 'current' else []
 
 rule all:
     input: expand(extracted_study_pattern, study_location=extracted_studies),
@@ -101,7 +109,8 @@ rule all:
         ld_db_file,
         gwas_upload_db_file,
         create_dbs_done_file,
-        static_web_files_ready_file
+        static_web_files_ready_file,
+        latest_results_targets
 
 rule extract_regions_from_studies:
     params: lambda wildcards: list(filter(bool, wildcards.study_location.split("/")))[-1]
@@ -300,6 +309,7 @@ rule compile_results:
     threads: 1
     params:
         block_list_arg=block_list_arg,
+        allow_list_arg=allow_list_arg,
     output:
         coloc_pairwise_results = coloc_pairwise_results,
         coloc_clustered_results = coloc_clustered_results,
@@ -320,7 +330,8 @@ rule compile_results:
             --coloc_pairwise_results_file {output.coloc_pairwise_results} \
             --coloc_clustered_results_file {output.coloc_clustered_results} \
             --rare_results_file {output.rare_results} \
-            {params.block_list_arg}
+            {params.block_list_arg} \
+            {params.allow_list_arg}
 
         #  rsync -Lavzh $RESULTS_DIR $BACKUP_DIR/results/ --exclude=".*"
          """
@@ -377,6 +388,22 @@ rule create_static_web_files:
             --results_dir {params.results_dir} \
             --static_web_dir {params.static_web_dir} \
             --static_web_files_ready_file {output}
+        """
+
+# compile_results reads studies_processed and traits_processed from latest/, so only copy once everything else succeeded
+rule update_latest_results:
+    input:
+        results = [coloc_pairwise_results, coloc_clustered_results, rare_results, study_extractions, new_studies_processed, new_traits_processed],
+        static_web_files_ready = static_web_files_ready_file
+    threads: 1
+    params:
+        latest_results_dir=latest_results_dir,
+    output: temporary(latest_results_updated_file)
+    shell:
+        """
+        mkdir -p {params.latest_results_dir}
+        cp {input.results} {params.latest_results_dir}/
+        touch {output}
         """
 
 onsuccess:

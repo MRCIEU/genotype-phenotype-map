@@ -7,10 +7,14 @@ fi
 
 # Defaults (env / .env can set these; CLI flags below override)
 export PIPELINE_VERSION="${PIPELINE_VERSION:-current}"
-export BLOCK_LIST="${BLOCK_LIST:-}"
+# default_block_list.csv keeps side-release studies (e.g. skin-consortium-*) out of main runs
+export BLOCK_LIST="${BLOCK_LIST:-/home/pipeline/pipeline_steps/data/default_block_list.csv}"
+export ALLOW_LIST="${ALLOW_LIST:-}"
 SKIP_IDENTIFY=false
 
-# Parse CLI: --version / -v, --block-list / --block_list, --skip-identify - removed from args passed to snakemake
+# Parse CLI: --version / -v, --block-list / --block_list, --allow-list / --allow_list, --skip-identify - removed from
+# args passed to snakemake
+# --allow-list cuts a side release in compile_results.R only. latest/ is only updated for the current version
 # --skip-identify keeps an existing studies_to_process.tsv (e.g. from scripts/requeue_studies_for_full_extraction.R)
 SNAKEMAKE_ARGS=()
 while [ $# -gt 0 ]; do
@@ -31,6 +35,14 @@ while [ $# -gt 0 ]; do
       export BLOCK_LIST="$2"
       shift 2
       ;;
+    --allow-list|--allow_list)
+      if [ -z "${2:-}" ]; then
+        echo "ERROR: $1 requires a value" >&2
+        exit 1
+      fi
+      export ALLOW_LIST="$2"
+      shift 2
+      ;;
     --skip-identify)
       SKIP_IDENTIFY=true
       shift
@@ -46,10 +58,10 @@ snakemake_log=$DATA_DIR/pipeline_metadata/logs/snakemake.log
 mkdir -p $(dirname $snakemake_log)
 
 export IMAGE=docker://mrcieu/genotype-phenotype-map:1.0.0
-export APPTAINER_VARS="--nv -B /local-scratch -B /projects -B /local-scratch/tmp:/tmp -B /home/$(whoami) -B $(pwd):/home/pipeline --env PIPELINE_VERSION=$PIPELINE_VERSION --env BLOCK_LIST=$BLOCK_LIST --pwd /home/pipeline "
+export APPTAINER_VARS="--nv -B /local-scratch -B /projects -B /local-scratch/tmp:/tmp -B /home/$(whoami) -B $(pwd):/home/pipeline --env PIPELINE_VERSION=$PIPELINE_VERSION --env BLOCK_LIST=$BLOCK_LIST --env ALLOW_LIST=$ALLOW_LIST --env VROOM_THREADS=1 --pwd /home/pipeline "
 
 echo "Start time $(date)"
-echo "PIPELINE_VERSION=$PIPELINE_VERSION BLOCK_LIST=${BLOCK_LIST:-<empty>}"
+echo "PIPELINE_VERSION=$PIPELINE_VERSION BLOCK_LIST=${BLOCK_LIST:-<empty>} ALLOW_LIST=${ALLOW_LIST:-<empty>}"
 if [[ "$SKIP_IDENTIFY" == true ]]; then
   echo "Skipping identify_studies_to_process.R, using the existing studies_to_process.tsv" &> $snakemake_log
 else
@@ -92,9 +104,7 @@ fi
 
 apptainer run $APPTAINER_VARS $IMAGE snakemake --profile ./ "${SNAKEMAKE_ARGS[@]}" &>> $snakemake_log
 
-# apptainer run $APPTAINER_VARS $IMAGE Rscript pipeline_steps/post_pipeline_cleanup.R \
-#   --current_results_dir $RESULTS_DIR/$PIPELINE_VERSION \
-#   --pipeline_summary_file $RESULTS_DIR/$PIPELINE_VERSION/pipeline_summary.html &>> $snakemake_log
+apptainer run $APPTAINER_VARS $IMAGE bash -c "cd scripts && Rscript cleanup_empty_study_directories.R" &>> $snakemake_log
 
 # rm $DATA_DIR/pipeline_metadata/studies_to_process.tsv
 echo "End time $(date)"

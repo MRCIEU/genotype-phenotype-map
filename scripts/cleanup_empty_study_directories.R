@@ -1,5 +1,4 @@
 source("../pipeline_steps/constants.R")
-source("../pipeline_steps/study_directory_helpers.R")
 
 parser <- argparser::arg_parser("Remove study directories with no extracted regions")
 parser <- argparser::add_argument(

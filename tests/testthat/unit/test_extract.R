@@ -126,7 +126,7 @@ test_that("extract summary_stats: the p value threshold decides which blocks pas
   }
 })
 
-test_that("extract summary_stats: QTL studies only extract the blocks that pass the p value threshold", {
+test_that("extract summary_stats: without extract_all_ld_blocks only the blocks that pass are extracted", {
   local_block()
   thresholds <- list(genome_wide = 5e-8, default = NA)
   expected_blocks <- list(genome_wide = fixture_block, default = c(fixture_block, second_block))
@@ -136,7 +136,8 @@ test_that("extract summary_stats: QTL studies only extract the blocks that pass 
       summary_stats_gwas(),
       study_name = paste0("unit-qtl-", name),
       p_value_threshold = thresholds[[name]],
-      data_type = data_types$protein
+      data_type = data_types$protein,
+      extract_all_ld_blocks = FALSE
     )
     result <- run_summary_stats(study_row)
     expect_step_succeeded(result, extracted_output_file(study_row))
@@ -425,6 +426,37 @@ test_that("extract besd: a cis study extracts the LD block of the top cis hit", 
   expect_true(file.exists(file.path(study_row$extracted_location, "clumped_snps.tsv")))
 })
 
+test_that("extract besd: the whole LD block of the top cis hit is extracted, not just the cis window", {
+  local_block()
+  # Moving the probe to 3.2Mb puts the start of its +-2Mb cis window at 1.2Mb: the window still holds the top hit
+  # (1:1213842) but cuts off the start of its LD block (1170341-1730405)
+  shifted_probe_bp <- 3200000
+  shifted_dir <- withr::local_tempdir()
+  fixture_prefix <- fixture_path("input_studies/besd", "GTEx-eQTL-tiny-cis")
+  for (extension in c(".besd", ".esi", ".json")) {
+    file.copy(paste0(fixture_prefix, extension), file.path(shifted_dir, paste0("GTEx-eQTL-tiny-cis", extension)))
+  }
+  epi <- read.delim(paste0(fixture_prefix, ".epi"), header = FALSE)
+  epi$V4 <- shifted_probe_bp
+  write.table(epi, file.path(shifted_dir, "GTEx-eQTL-tiny-cis.epi"),
+    sep = "\t", quote = FALSE, row.names = FALSE, col.names = FALSE
+  )
+  study_row <- studies_to_process_row(
+    "unit-besd-shifted-probe", data_formats$besd, file.path(shifted_dir, "GTEx-eQTL-tiny-cis"),
+    probe = gtex_eqtl_probe, data_type = data_types$gene_expression, p_value_threshold = 5e-8
+  )
+
+  result <- run_besd(study_row)
+  expect_step_succeeded(result, extracted_output_file(study_row))
+
+  extracted_snps <- read_extracted_snps(study_row)
+  expect_equal(nrow(extracted_snps), 1)
+  expect_equal(extracted_snps$ld_block, second_block)
+  expect_extractions_inside_blocks(extracted_snps)
+  extraction <- read_tsv(extracted_snps$file)
+  expect_lt(min(extraction$BP), shifted_probe_bp - 2000000)
+})
+
 # the tiny GTEx BESD only has hits outside the cis block below p = 1e-2
 test_that("extract besd: cis_trans studies extract trans regions outside the cis block", {
   local_block()
@@ -544,9 +576,9 @@ test_that("extract opengwas: GRCh37 VCFs are lifted over, clumped, and every LD 
   expect_equal(read_extracted_snps(study_row)$ld_block, extracted_snps$ld_block)
 })
 
-test_that("extract opengwas: QTL studies only extract the blocks with a clumped hit", {
+test_that("extract opengwas: without extract_all_ld_blocks only the blocks with a clumped hit are extracted", {
   local_block()
-  study_row <- opengwas_study(p_value_threshold = 5e-8, data_type = data_types$protein)
+  study_row <- opengwas_study(p_value_threshold = 5e-8, data_type = data_types$protein, extract_all_ld_blocks = FALSE)
 
   result <- run_opengwas(study_row)
   expect_step_succeeded(result, extracted_output_file(study_row))

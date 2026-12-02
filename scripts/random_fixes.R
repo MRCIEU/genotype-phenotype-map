@@ -1634,11 +1634,20 @@ create_svgs_for_all_phenotypes <- function() {
 
   studies <- vroom::vroom(glue::glue(results_dir, "latest/studies_processed.tsv.gz"), show_col_types = F) |>
     dplyr::filter(data_type == "phenotype" & variant_type == "common")
-  # dplyr::filter(study_name == "ebi-a-GCST90002384")
 
-  lapply(seq_len(nrow(studies)), function(i) {
+  # One fork per study (mc.preschedule = FALSE) so memory is released after each study and uneven study sizes
+  # balance out. Each worker holds a full GWAS + ggplot in memory, so keep this well below the core count.
+  parallel::mclapply(seq_len(nrow(studies)), mc.cores = 30, mc.preschedule = FALSE, function(i) {
+    data.table::setDTthreads(1)
     study <- studies[i, ]
-    # if (file.exists(glue::glue('{study$extracted_location}/svgs/full.zip'))) return()
+    # Skip studies already re-rendered with the compressed y axis (full.json gained compression_start_lp)
+    json_file <- glue::glue("{study$extracted_location}/svgs/full.json")
+    already_fixed <- file.exists(json_file) &&
+      any(grepl("compression_start_lp", readLines(json_file, warn = FALSE), fixed = TRUE))
+    if (already_fixed) {
+      message(glue::glue("Skipping {study$study_name} as it has already been fixed"))
+      return(invisible(NULL))
+    }
 
     print(study$study_name)
     dir.create(glue::glue("{study$extracted_location}/svgs"), showWarnings = F, recursive = T)
@@ -2315,6 +2324,304 @@ print_alleles_to_flip <- function() {
     return()
   })
   return()
+}
+
+# One-off: some imputed files (written around 2026-09-29) are missing the IMPUTED column, which breaks finemapping.
+# Removes them from imputed_studies.tsv, along with their finemapped and pairwise coloc results,
+# so the pipeline re-imputes, re-finemaps and re-colocs them on the next run.
+remove_imputations_missing_imputed_column <- function() {
+  ld_block_dirs <- dirname(Sys.glob(glue::glue("{ld_block_data_dir}*/*/*/imputed_studies.tsv")))
+  message(glue::glue("Checking {length(ld_block_dirs)} LD blocks"))
+
+  removed <- parallel::mclapply(ld_block_dirs, mc.cores = 20, mc.preschedule = FALSE, function(ld_block_dir) {
+    imputed_studies_file <- file.path(ld_block_dir, "imputed_studies.tsv")
+    imputed_studies <- vroom::vroom(imputed_studies_file, show_col_types = F, col_types = imputed_column_types)
+
+    missing_imputed_column <- vapply(imputed_studies$file, function(file) {
+      if (!file.exists(file)) {
+        return(FALSE)
+      }
+      header <- readLines(file, n = 1)
+      return(length(header) == 0 || !"IMPUTED" %in% strsplit(header, "\t")[[1]])
+    }, logical(1))
+
+    bad_studies <- imputed_studies[missing_imputed_column, , drop = FALSE]
+    if (nrow(bad_studies) == 0) {
+      return(NULL)
+    }
+    message(glue::glue("{ld_block_dir}: removing {nrow(bad_studies)} imputed studies"))
+    vroom::vroom_write(dplyr::filter(imputed_studies, !file %in% bad_studies$file), imputed_studies_file)
+
+    finemapped_studies_file <- file.path(ld_block_dir, "finemapped_studies.tsv")
+    if (file.exists(finemapped_studies_file)) {
+      finemapped_studies <- vroom::vroom(finemapped_studies_file, show_col_types = F)
+      if (any(finemapped_studies$study %in% bad_studies$study)) {
+        vroom::vroom_write(dplyr::filter(finemapped_studies, !study %in% bad_studies$study), finemapped_studies_file)
+      }
+    }
+
+    flattened_block_name <- flattened_ld_block_name(sub(ld_block_data_dir, "", ld_block_dir, fixed = TRUE))
+    study_dirs <- dirname(dirname(bad_studies$file))
+    finemapped_files <- Sys.glob(glue::glue("{study_dirs}/finemapped/{flattened_block_name}_*"))
+    file.remove(finemapped_files)
+
+    pairwise_coloc_file <- file.path(ld_block_dir, "coloc_pairwise_results.tsv.gz")
+    if (file.exists(pairwise_coloc_file)) {
+      pairwise_coloc <- vroom::vroom(pairwise_coloc_file, show_col_types = F)
+      bad_coloc_rows <- pairwise_coloc$study_a %in% bad_studies$study | pairwise_coloc$study_b %in% bad_studies$study
+      if (any(bad_coloc_rows)) {
+        vroom::vroom_write(pairwise_coloc[!bad_coloc_rows, ], pairwise_coloc_file)
+      }
+    }
+
+    return(dplyr::select(bad_studies, study, file, ld_block))
+  }) |> dplyr::bind_rows()
+
+  message(glue::glue(
+    "Removed {nrow(removed)} imputed files across {length(unique(removed$ld_block))} LD blocks ",
+    "({length(unique(removed$study))} studies)"
+  ))
+  return(removed)
+}
+
+# One-off (Nov 2026): relabel cis/trans in every finemapped_studies.tsv by distance from each credible set's lead to
+# its study's own gene body (cis_trans_by_gene_distance, the rule finemap now applies), so finemapping isn't rerun.
+# Fixes cis blocks that the pre-4-Oct-2026 finemap bug set entirely to trans, neighbouring LD blocks inside the cis
+# window, and UKB-PPP studies whose .epi probe positions are GRCh37. Only rows labelled cis or trans with a gene
+# position change. Every changed row is written to log_file (with its old label) so the change can be reverted.
+# Run with dry_run = TRUE first; compile_results.R and create_db_from_results.R need rerunning afterwards.
+relabel_finemapped_cis_trans_by_gene_distance <- function(
+  dry_run = TRUE,
+  mc.cores = 20,
+  studies_processed_file = glue::glue("{current_results_dir}/studies_processed.tsv.gz"),
+  log_file = glue::glue(
+    "{pipeline_metadata_dir}/cis_trans_relabel_{ifelse(dry_run, 'dry_run', 'log')}_",
+    "{format(Sys.time(), '%Y%m%d_%H%M')}.tsv"
+  )
+) {
+  gene_positions <- vroom::vroom(
+    studies_processed_file,
+    col_types = vroom::cols_only(study_name = "c", data_type = "c", gene = "c", ensg = "c"),
+    show_col_types = FALSE
+  ) |>
+    load_study_gene_positions()
+  message(glue::glue("{sum(!is.na(gene_positions$gene_chr))} / {nrow(gene_positions)} studies have a gene position"))
+
+  ld_blocks <- vroom::vroom("../pipeline_steps/data/ld_blocks.tsv", show_col_types = FALSE)
+  ld_info <- construct_ld_block(ld_blocks$ancestry, ld_blocks$chr, ld_blocks$start, ld_blocks$stop)
+  ld_info <- ld_info[dir.exists(ld_info$ld_block_data), ]
+
+  changes <- parallel::mclapply(ld_info$block, mc.cores = mc.cores, function(block) {
+    finemapped_studies_file <- glue::glue("{ld_block_data_dir}/{block}/finemapped_studies.tsv")
+    if (!file.exists(finemapped_studies_file)) {
+      return(NULL)
+    }
+    finemapped_studies <- vroom::vroom(
+      finemapped_studies_file,
+      show_col_types = FALSE,
+      col_types = finemapped_column_types
+    )
+    relabelled <- finemapped_studies |>
+      dplyr::left_join(gene_positions, by = c("study" = "study_name")) |>
+      dplyr::mutate(new_cis_trans = cis_trans_by_gene_distance(cis_trans, chr, bp, gene_chr, gene_start, gene_stop))
+    if (nrow(relabelled) != nrow(finemapped_studies)) {
+      stop(glue::glue("{block}: row count changed after joining gene positions"))
+    }
+
+    changed <- relabelled |> dplyr::filter(dplyr::coalesce(cis_trans != new_cis_trans, FALSE))
+    if (nrow(changed) == 0) {
+      return(NULL)
+    }
+
+    if (!dry_run) {
+      finemapped_studies$cis_trans <- relabelled$new_cis_trans
+      vroom::vroom_write(finemapped_studies, finemapped_studies_file)
+    }
+    return(dplyr::select(changed, ld_block, unique_study_id, study, chr, bp, old_cis_trans = cis_trans, new_cis_trans))
+  })
+
+  failed <- vapply(changes, function(change) return(inherits(change, "try-error")), logical(1))
+  if (any(failed)) {
+    stop(glue::glue("{sum(failed)} LD blocks failed: {paste(ld_info$block[failed], collapse = ', ')}"))
+  }
+  changes <- dplyr::bind_rows(changes)
+
+  vroom::vroom_write(changes, log_file)
+  message(glue::glue(
+    "{ifelse(dry_run, 'Dry run: would relabel', 'Relabelled')} {nrow(changes)} credible sets in ",
+    "{length(unique(changes$ld_block))} LD blocks ({length(unique(changes$study))} studies). Log: {log_file}"
+  ))
+  print(changes |> dplyr::count(source = sub("-.*", "", study), old_cis_trans, new_cis_trans))
+  return(invisible(changes))
+}
+
+# (study, ld_block) keys of extractions tagged cis by their QTL source, from every extracted_studies.tsv. A study with
+# both cis and trans extractions in the same LD block is left out, as its credible sets can't be matched to one.
+load_cis_tagged_extraction_keys <- function(mc.cores = 20) {
+  ld_blocks <- vroom::vroom("../pipeline_steps/data/ld_blocks.tsv", show_col_types = FALSE)
+  ld_info <- construct_ld_block(ld_blocks$ancestry, ld_blocks$chr, ld_blocks$start, ld_blocks$stop)
+  ld_info <- ld_info[dir.exists(ld_info$ld_block_data), ]
+
+  keys <- parallel::mclapply(ld_info$block, mc.cores = mc.cores, function(block) {
+    extracted_studies_file <- glue::glue("{ld_block_data_dir}/{block}/extracted_studies.tsv")
+    if (!file.exists(extracted_studies_file)) {
+      return(NULL)
+    }
+    labels <- vroom::vroom(
+      extracted_studies_file,
+      col_types = vroom::cols_only(study = "c", cis_trans = "c"),
+      show_col_types = FALSE
+    ) |>
+      dplyr::distinct(study, cis_trans)
+    cis_studies <- labels$study[dplyr::coalesce(labels$cis_trans == cis_trans$cis_only, FALSE)]
+    not_cis_studies <- labels$study[!dplyr::coalesce(labels$cis_trans == cis_trans$cis_only, FALSE)]
+    return(paste(setdiff(cis_studies, not_cis_studies), block))
+  })
+
+  failed <- vapply(keys, function(key) return(inherits(key, "try-error")), logical(1))
+  if (any(failed)) {
+    stop(glue::glue("{sum(failed)} LD blocks failed: {paste(ld_info$block[failed], collapse = ', ')}"))
+  }
+  keys <- unlist(keys)
+  message(glue::glue("{length(keys)} cis-tagged study extractions"))
+  return(keys)
+}
+
+stop_if_finemap_is_running <- function() {
+  if (system("pgrep -f finemap_studies_in_ld_block.R", ignore.stdout = TRUE) == 0) {
+    stop("finemap_studies_in_ld_block.R is running, and it rewrites finemapped_studies.tsv. Rerun when it has finished")
+  }
+  return(invisible(NULL))
+}
+
+# One-off (Nov 2026): cis labels from the QTL source are kept, however far a credible set is from its gene (the rule
+# finemap now applies). Earlier finemap code turned cis credible sets trans when they were 1Mb or more from the
+# extraction's lead SNP, and relabel_finemapped_cis_trans_by_gene_distance() (applied 2026-11-24) turned them trans
+# when they were over 1Mb from their gene. This sets every trans credible set whose extraction was tagged cis back to
+# cis in each finemapped_studies.tsv. Every changed row is written to log_file (with its old label) so the change can
+# be reverted. Run with dry_run = TRUE first, and only while the pipeline is not finemapping.
+restore_source_cis_in_finemapped_studies <- function(
+  dry_run = TRUE,
+  mc.cores = 20,
+  log_file = glue::glue(
+    "{pipeline_metadata_dir}/cis_restore_finemapped_{ifelse(dry_run, 'dry_run', 'log')}_",
+    "{format(Sys.time(), '%Y%m%d_%H%M')}.tsv"
+  )
+) {
+  if (!dry_run) stop_if_finemap_is_running()
+  cis_tagged_keys <- load_cis_tagged_extraction_keys(mc.cores)
+
+  ld_blocks <- vroom::vroom("../pipeline_steps/data/ld_blocks.tsv", show_col_types = FALSE)
+  ld_info <- construct_ld_block(ld_blocks$ancestry, ld_blocks$chr, ld_blocks$start, ld_blocks$stop)
+  ld_info <- ld_info[dir.exists(ld_info$ld_block_data), ]
+
+  changes <- parallel::mclapply(ld_info$block, mc.cores = mc.cores, function(block) {
+    finemapped_studies_file <- glue::glue("{ld_block_data_dir}/{block}/finemapped_studies.tsv")
+    if (!file.exists(finemapped_studies_file)) {
+      return(NULL)
+    }
+    finemapped_studies <- vroom::vroom(
+      finemapped_studies_file,
+      show_col_types = FALSE,
+      col_types = finemapped_column_types
+    )
+    to_restore <- dplyr::coalesce(finemapped_studies$cis_trans == cis_trans$trans_only, FALSE) &
+      paste(finemapped_studies$study, finemapped_studies$ld_block) %in% cis_tagged_keys
+    if (!any(to_restore)) {
+      return(NULL)
+    }
+    changed <- finemapped_studies[to_restore, ] |>
+      dplyr::select(ld_block, unique_study_id, study, chr, bp, old_cis_trans = cis_trans) |>
+      dplyr::mutate(new_cis_trans = cis_trans$cis_only)
+
+    if (!dry_run) {
+      finemapped_studies$cis_trans[to_restore] <- cis_trans$cis_only
+      vroom::vroom_write(finemapped_studies, finemapped_studies_file)
+    }
+    return(changed)
+  })
+
+  failed <- vapply(changes, function(change) return(inherits(change, "try-error")), logical(1))
+  if (any(failed)) {
+    stop(glue::glue("{sum(failed)} LD blocks failed: {paste(ld_info$block[failed], collapse = ', ')}"))
+  }
+  changes <- dplyr::bind_rows(changes)
+
+  vroom::vroom_write(changes, log_file)
+  message(glue::glue(
+    "{ifelse(dry_run, 'Dry run: would restore', 'Restored')} cis for {nrow(changes)} credible sets in ",
+    "{length(unique(changes$ld_block))} LD blocks ({length(unique(changes$study))} studies). Log: {log_file}"
+  ))
+  print(changes |> dplyr::count(source = sub("-.*", "", study)))
+  return(invisible(changes))
+}
+
+# One-off (Nov 2026): the same cis restore for a results version's study_extractions.tsv.gz (e.g. current or 1.0.0),
+# instead of recompiling it, as only the cis_trans column changes. Every column is read and written as text, so nothing
+# else is reformatted, and the patched file is checked to differ from the original in exactly the restored cis_trans
+# values. The original is kept as study_extractions_pre_cis_restore.tsv.gz. Rerun create_db_from_results.R
+# --studies_db_only for the version afterwards.
+restore_source_cis_in_study_extractions <- function(
+  version_results_dir,
+  dry_run = TRUE,
+  mc.cores = 20,
+  log_file = glue::glue(
+    "{pipeline_metadata_dir}/cis_restore_study_extractions_{basename(version_results_dir)}_",
+    "{ifelse(dry_run, 'dry_run', 'log')}_{format(Sys.time(), '%Y%m%d_%H%M')}.tsv"
+  )
+) {
+  study_extractions_file <- file.path(version_results_dir, "study_extractions.tsv.gz")
+  backup_file <- file.path(version_results_dir, "study_extractions_pre_cis_restore.tsv.gz")
+  patched_file <- file.path(version_results_dir, "study_extractions_patched.tsv.gz")
+  read_as_text <- function(file) {
+    return(vroom::vroom(
+      file,
+      delim = "\t",
+      col_types = vroom::cols(.default = "c"),
+      na = character(),
+      quote = "",
+      trim_ws = FALSE,
+      show_col_types = FALSE
+    ))
+  }
+
+  cis_tagged_keys <- load_cis_tagged_extraction_keys(mc.cores)
+  study_extractions <- read_as_text(study_extractions_file)
+  to_restore <- study_extractions$cis_trans == cis_trans$trans_only &
+    paste(study_extractions$study, study_extractions$ld_block) %in% cis_tagged_keys
+  changes <- study_extractions[to_restore, ] |>
+    dplyr::select(ld_block, unique_study_id, study, chr, bp, old_cis_trans = cis_trans) |>
+    dplyr::mutate(new_cis_trans = cis_trans$cis_only)
+  vroom::vroom_write(changes, log_file)
+  message(glue::glue(
+    "{ifelse(dry_run, 'Dry run: would restore', 'Restoring')} cis for {nrow(changes)} of {nrow(study_extractions)} ",
+    "study_extractions rows ({length(unique(changes$study))} studies). Log: {log_file}"
+  ))
+  print(changes |> dplyr::count(source = sub("-.*", "", study)))
+  if (dry_run || nrow(changes) == 0) {
+    return(invisible(changes))
+  }
+
+  if (!file.exists(backup_file)) {
+    file.copy(study_extractions_file, backup_file, copy.date = TRUE)
+  }
+  original <- study_extractions
+  study_extractions$cis_trans[to_restore] <- cis_trans$cis_only
+  vroom::vroom_write(study_extractions, patched_file, delim = "\t", quote = "none", escape = "none", na = "NA")
+
+  patched <- read_as_text(patched_file)
+  other_columns <- setdiff(colnames(original), "cis_trans")
+  if (!identical(as.data.frame(original[other_columns]), as.data.frame(patched[other_columns]))) {
+    stop(glue::glue("Columns other than cis_trans changed in {patched_file}; {study_extractions_file} is unchanged"))
+  }
+  n_changed <- sum(original$cis_trans != patched$cis_trans)
+  if (n_changed != nrow(changes)) {
+    stop(glue::glue("{n_changed} cis_trans values changed, not {nrow(changes)}; {study_extractions_file} is unchanged"))
+  }
+
+  file.rename(patched_file, study_extractions_file)
+  message(glue::glue("Patched {study_extractions_file} (original kept as {backup_file})"))
+  return(invisible(changes))
 }
 
 

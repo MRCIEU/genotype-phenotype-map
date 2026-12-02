@@ -1,4 +1,8 @@
-options(error = function() traceback(20))
+# Non-interactive scripts must exit non-zero on error, otherwise Rscript exits 0 and snakemake carries on
+options(error = function() {
+  traceback(20)
+  if (!interactive()) quit(save = "no", status = 1)
+})
 Sys.setenv("VROOM_CONNECTION_SIZE" = 500000)
 options(duckdb.shared_home = TRUE)
 
@@ -87,12 +91,6 @@ qtl_data_types <- c(
   data_types$protein,
   data_types$methylation
 )
-
-# Common non-QTL studies extract every LD block (if at least one passes their p value threshold), so the
-# associations DB holds their beta/se at every coloc SNP, not only where they are significant
-extract_all_ld_blocks <- function(data_type, variant_type) {
-  return(data_type %in% non_qtl_data_types & variant_type == variant_types$common)
-}
 
 data_type_names <- list(
   splice_variant = "sQTL",
@@ -534,9 +532,110 @@ is_study_blocked <- function(block_list, study_name, cis_trans) {
   }, logical(1)))
 }
 
+# default_block_list.csv is used by every main run, so it keeps the unsuffixed file names
 get_block_list_name <- function(block_list) {
   if (!is.null(block_list) && !is.na(block_list) && file.exists(block_list)) {
+    if (basename(block_list) == "default_block_list.csv") {
+      return(NULL)
+    }
     return(sub("_block_list.csv", "", basename(block_list)))
   }
   return(NULL)
+}
+
+# Builds a gene-name -> gene_annotations.id lookup that also resolves HGNC
+# aliases (from gene_info.tsv gene_alias) and bare ENSG ids (for rows that
+# still carry a gene's old ENSG-id display name). Primary symbols always win;
+# an alias that collides with a primary symbol, or that maps to more than one
+# gene, is left unmapped to avoid wrong links. This keeps name-based joins
+# (e.g. study extractions that still carry old symbols such as BVES) pointing
+# at the right gene after gene names are re-synced to current HGNC symbols.
+build_gene_name_lookup <- function(gene_annotations) {
+  symbols <- data.frame(
+    gene_name = gene_annotations$gene,
+    gene_id = gene_annotations$id,
+    stringsAsFactors = FALSE
+  )
+  ensembl_names <- data.frame(
+    gene_name = gene_annotations$ensembl_id,
+    gene_id = gene_annotations$id,
+    stringsAsFactors = FALSE
+  )
+
+  alias_rows <- gene_annotations[
+    !is.na(gene_annotations$gene_alias) & gene_annotations$gene_alias != "",
+  ]
+  if (nrow(alias_rows) > 0) {
+    parts <- strsplit(as.character(alias_rows$gene_alias), "\\s*,\\s*")
+    alias_df <- data.frame(
+      gene_name = trimws(unlist(parts)),
+      gene_id = rep(alias_rows$id, lengths(parts)),
+      stringsAsFactors = FALSE
+    )
+    alias_df <- alias_df[alias_df$gene_name != "", ]
+    # a primary symbol always wins; drop alias names that collide with a symbol
+    alias_df <- alias_df[!alias_df$gene_name %in% symbols$gene_name, ]
+    lookup <- rbind(symbols, ensembl_names, alias_df)
+  } else {
+    lookup <- rbind(symbols, ensembl_names)
+  }
+
+  # drop names that map to more than one gene (ambiguous aliases)
+  n_per_name <- table(lookup$gene_name)
+  lookup <- lookup[lookup$gene_name %in% names(n_per_name)[n_per_name == 1], ]
+  rownames(lookup) <- NULL
+  return(tibble::as_tibble(lookup))
+}
+
+# A QTL credible set tagged trans becomes cis when its lead SNP is within this distance of its own gene's body
+cis_max_distance_from_gene <- 1000000
+
+#' Gene body (GRCh38, from gene_info.tsv) for each QTL study, matched on ensg first and then on gene symbol or alias,
+#' the same way create_db_from_results.R assigns studies.gene_id. Methylation and gene-less studies get NA.
+#' @param studies data.frame with study_name and data_type columns, and gene and ensg columns if any study has them
+load_study_gene_positions <- function(studies) {
+  # only QTLs have a gene, and a batch without BESD studies has no ensg column
+  studies <- dplyr::filter(studies, data_type %in% qtl_data_types)
+  if (!"gene" %in% colnames(studies)) {
+    studies <- dplyr::mutate(studies, gene = NA_character_)
+  }
+  if (!"ensg" %in% colnames(studies)) {
+    studies <- dplyr::mutate(studies, ensg = NA_character_)
+  }
+
+  gene_info <- vroom::vroom(file.path(variant_annotation_dir, "gene_info.tsv"), show_col_types = FALSE) |>
+    dplyr::select(ensembl_id, gene, gene_alias, chr, start, stop)
+  name_lookup <- gene_info |>
+    dplyr::mutate(id = ensembl_id) |>
+    build_gene_name_lookup() |>
+    dplyr::rename(ensembl_id_from_name = gene_id)
+
+  gene_positions <- studies |>
+    dplyr::distinct(study_name, .keep_all = TRUE) |>
+    dplyr::mutate(gene = as.character(gene), ensg = as.character(ensg)) |>
+    dplyr::left_join(name_lookup, by = c("gene" = "gene_name")) |>
+    dplyr::mutate(
+      ensembl_id = dplyr::case_when(
+        data_type == data_types$methylation ~ NA_character_,
+        ensg %in% gene_info$ensembl_id ~ ensg,
+        TRUE ~ ensembl_id_from_name
+      )
+    ) |>
+    dplyr::left_join(
+      dplyr::select(gene_info, ensembl_id, gene_chr = chr, gene_start = start, gene_stop = stop),
+      by = "ensembl_id"
+    ) |>
+    dplyr::select(study_name, gene_chr, gene_start, gene_stop)
+  return(gene_positions)
+}
+
+#' A trans credible set becomes cis if bp is within cis_max_distance_from_gene of the gene body.
+#' cis labels from the QTL source are kept, however far from the gene. Rows with no current label (non-QTL studies)
+#' or no gene position keep their current label.
+cis_trans_by_gene_distance <- function(current_cis_trans, chr, bp, gene_chr, gene_start, gene_stop) {
+  distance_from_gene <- pmax(gene_start - bp, bp - gene_stop, 0)
+  is_cis <- as.character(chr) == as.character(gene_chr) & distance_from_gene <= cis_max_distance_from_gene
+  new_cis_trans <- ifelse(is_cis, cis_trans$cis_only, cis_trans$trans_only)
+  keep_current <- is.na(current_cis_trans) | current_cis_trans == cis_trans$cis_only | is.na(gene_chr) | is.na(bp)
+  return(ifelse(keep_current, current_cis_trans, new_cis_trans))
 }

@@ -6,7 +6,10 @@ minimum_snps_in_opengwas_study <- 1000000
 study_list <- vroom::vroom(
   "data/study_list.csv",
   show_col_types = F,
-  col_types = vroom::cols(processing_complete = vroom::col_logical())
+  col_types = vroom::cols(
+    processing_complete = vroom::col_logical(),
+    extract_all_ld_blocks = vroom::col_logical()
+  )
 )
 studies_to_ignore <- vroom::vroom("data/ignore_studies.tsv", delim = "\t", show_col_types = F)
 rare_studies_to_ignore <- vroom::vroom("data/ignore_studies_rare.tsv", delim = "\t", show_col_types = F)
@@ -16,7 +19,10 @@ if (!is.na(TEST_RUN)) {
   study_list <- vroom::vroom(
     "../tests/data/study_list.csv",
     show_col_types = F,
-    col_types = vroom::cols(processing_complete = vroom::col_logical())
+    col_types = vroom::cols(
+      processing_complete = vroom::col_logical(),
+      extract_all_ld_blocks = vroom::col_logical()
+    )
   )
 }
 if (file.exists(studies_processed_file)) {
@@ -91,7 +97,11 @@ write_studies_to_process <- function(studies_to_process) {
 validate_study_list <- function(study_list) {
   study_sources <- vroom::vroom("data/study_sources.csv", show_col_types = F)
 
-  if (!all(study_list$source %in% study_sources$source)) stop("Error: study_list and study_sources are not compatible")
+  # summary_stats sources come from their metadata.csv, not study_sources.csv
+  static_source_rows <- dplyr::filter(study_list, data_format != data_formats$summary_stats)
+  if (!all(static_source_rows$source %in% study_sources$source)) {
+    stop("Error: study_list and study_sources are not compatible")
+  }
   if (!all(study_list$data_type %in% data_types)) stop("Error: some data_type values in study_list are not valid")
   if (!all(study_list$data_format %in% data_formats)) stop("Error: some data_format values in study_list are not valid")
   if (!all(study_list$variant_type %in% variant_types)) {
@@ -116,6 +126,12 @@ validate_study_list <- function(study_list) {
   }
   if (!all(study_list$processing_complete %in% c(TRUE, FALSE))) {
     stop("Error: processing_complete must be TRUE or FALSE for all study_list rows")
+  }
+  if (!"extract_all_ld_blocks" %in% colnames(study_list)) {
+    stop("Error: study_list must include an extract_all_ld_blocks column")
+  }
+  if (!all(study_list$extract_all_ld_blocks %in% c(TRUE, FALSE))) {
+    stop("Error: extract_all_ld_blocks must be TRUE or FALSE for all study_list rows")
   }
 }
 
@@ -150,7 +166,8 @@ calculate_besd_studies_to_process <- function(entries) {
       p_value_threshold = entry[["p_value_threshold"]],
       ancestry = entry[["ancestry"]],
       variant_type = entry[["variant_type"]],
-      coverage = entry[["coverage"]]
+      coverage = entry[["coverage"]],
+      extract_all_ld_blocks = as.logical(entry[["extract_all_ld_blocks"]])
     ))
   }) |> dplyr::bind_rows()
 
@@ -218,7 +235,8 @@ calculate_besd_studies_to_process <- function(entries) {
       cell_type = cell_type,
       coverage = besd_study[["coverage"]],
       heritability = NA,
-      heritability_se = NA
+      heritability_se = NA,
+      extract_all_ld_blocks = as.logical(besd_study[["extract_all_ld_blocks"]])
     ))
   }) |>
     dplyr::bind_rows())
@@ -240,7 +258,8 @@ calculate_opengwas_studies_to_process <- function(entries) {
       p_value_threshold = entry[["p_value_threshold"]],
       data_format = entry[["data_format"]],
       variant_type = entry[["variant_type"]],
-      coverage = entry[["coverage"]]
+      coverage = entry[["coverage"]],
+      extract_all_ld_blocks = as.logical(entry[["extract_all_ld_blocks"]])
     ))
   }) |> dplyr::bind_rows()
 
@@ -305,7 +324,8 @@ calculate_opengwas_studies_to_process <- function(entries) {
       cell_type = NA,
       coverage = opengwas_study[["coverage"]],
       heritability = ldsc_observed_h2,
-      heritability_se = ldsc_observed_h2_se
+      heritability_se = ldsc_observed_h2_se,
+      extract_all_ld_blocks = as.logical(opengwas_study[["extract_all_ld_blocks"]])
     ))
   }) |>
     dplyr::bind_rows()
@@ -351,7 +371,8 @@ calculate_tsv_studies_to_process <- function(entries) {
       cell_type = NA,
       coverage = entry[["coverage"]],
       heritability = NA,
-      heritability_se = NA
+      heritability_se = NA,
+      extract_all_ld_blocks = as.logical(entry[["extract_all_ld_blocks"]])
     ))
   }) |>
     dplyr::bind_rows()
@@ -469,6 +490,7 @@ calculate_summary_stats_studies_to_process <- function(entries) {
       coverage = entry[["coverage"]],
       heritability = NA,
       heritability_se = NA,
+      extract_all_ld_blocks = as.logical(entry[["extract_all_ld_blocks"]]),
       file_type = summary_metadata$file_type,
       column_names = column_names_json
     ))

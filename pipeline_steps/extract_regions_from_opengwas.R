@@ -42,7 +42,7 @@ main <- function() {
   clumped_snps <- find_clumped_hits(study, vcf_file, p_value_threshold)
   vroom::vroom_write(clumped_snps, clumped_hits_file)
 
-  extract_all_blocks <- extract_all_ld_blocks(study$data_type, study$variant_type)
+  extract_all_blocks <- isTRUE(as.logical(study$extract_all_ld_blocks))
   extracted_snps <- extract_clumped_regions(study, vcf_file, clumped_snps, extract_all_blocks)
   create_svgs(study, vcf_file)
 

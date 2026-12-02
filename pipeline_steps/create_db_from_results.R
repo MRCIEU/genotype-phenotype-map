@@ -214,50 +214,6 @@ resolve_ids_for_table <- function(table, existing_ids = NULL, join_by) {
   return(table)
 }
 
-# Builds a gene-name -> gene_annotations.id lookup that also resolves HGNC
-# aliases (from gene_info.tsv gene_alias) and bare ENSG ids (for rows that
-# still carry a gene's old ENSG-id display name). Primary symbols always win;
-# an alias that collides with a primary symbol, or that maps to more than one
-# gene, is left unmapped to avoid wrong links. This keeps name-based joins
-# (e.g. study extractions that still carry old symbols such as BVES) pointing
-# at the right gene after gene names are re-synced to current HGNC symbols.
-build_gene_name_lookup <- function(gene_annotations) {
-  symbols <- data.frame(
-    gene_name = gene_annotations$gene,
-    gene_id = gene_annotations$id,
-    stringsAsFactors = FALSE
-  )
-  ensembl_names <- data.frame(
-    gene_name = gene_annotations$ensembl_id,
-    gene_id = gene_annotations$id,
-    stringsAsFactors = FALSE
-  )
-
-  alias_rows <- gene_annotations[
-    !is.na(gene_annotations$gene_alias) & gene_annotations$gene_alias != "",
-  ]
-  if (nrow(alias_rows) > 0) {
-    parts <- strsplit(as.character(alias_rows$gene_alias), "\\s*,\\s*")
-    alias_df <- data.frame(
-      gene_name = trimws(unlist(parts)),
-      gene_id = rep(alias_rows$id, lengths(parts)),
-      stringsAsFactors = FALSE
-    )
-    alias_df <- alias_df[alias_df$gene_name != "", ]
-    # a primary symbol always wins; drop alias names that collide with a symbol
-    alias_df <- alias_df[!alias_df$gene_name %in% symbols$gene_name, ]
-    lookup <- rbind(symbols, ensembl_names, alias_df)
-  } else {
-    lookup <- rbind(symbols, ensembl_names)
-  }
-
-  # drop names that map to more than one gene (ambiguous aliases)
-  n_per_name <- table(lookup$gene_name)
-  lookup <- lookup[lookup$gene_name %in% names(n_per_name)[n_per_name == 1], ]
-  rownames(lookup) <- NULL
-  return(tibble::as_tibble(lookup))
-}
-
 #' Load study_sources rows from summary_stats metadata.csv files.
 #' Keeps per-file citations out of studies_processed; only used when building the DB.
 load_summary_stats_study_sources <- function() {
@@ -310,7 +266,14 @@ load_summary_stats_study_sources <- function() {
 
 load_data_for_studies_db <- function(studies_db, studies_conn) {
   static_sources <- vroom::vroom(file.path("data/study_sources.csv"), show_col_types = F)
-  dynamic_sources <- load_summary_stats_study_sources()
+  # study_list.csv names every summary_stats metadata.csv, so only add the sources of studies in this release
+  released_sources <- vroom::vroom(
+    file.path(args$results_dir, "studies_processed.tsv.gz"),
+    show_col_types = F,
+    col_select = "source"
+  )$source
+  dynamic_sources <- load_summary_stats_study_sources() |>
+    dplyr::filter(source %in% released_sources)
   studies_db$study_sources$data <- dplyr::bind_rows(
     static_sources,
     dplyr::filter(dynamic_sources, !source %in% static_sources$source)
@@ -475,11 +438,14 @@ load_data_for_studies_db <- function(studies_db, studies_conn) {
     dplyr::rename_with(tolower) |>
     format_rare_results(studies_db)
 
-  studies_db <- format_pleiotropy_scores(studies_db)
-
   studies_db <- load_pathway_tables(studies_db)
 
-  lapply(studies_db, \(table) DBI::dbAppendTable(studies_conn, table$name, table$data))
+  # Pleiotropy tables are populated after high LD variants are merged, so they use the final coloc_groups variant ids
+  pleiotropy_tables <- c("variant_pleiotropy", "gene_pleiotropy")
+  lapply(
+    studies_db[!names(studies_db) %in% pleiotropy_tables],
+    \(table) DBI::dbAppendTable(studies_conn, table$name, table$data)
+  )
 
   return(studies_db)
 }
@@ -800,7 +766,16 @@ format_pleiotropy_scores <- function(studies_db) {
 }
 
 load_data_into_coloc_pairs_db <- function(coloc_pairs_full_conn, coloc_pairs_significant_conn, studies_db) {
-  pairwise_colocs <- data.table::fread(file.path(args$results_dir, "coloc_pairwise_results.tsv.gz"))
+  # Only read the columns needed for the coloc pairs tables, the file can have ~1B rows
+  pairwise_colocs <- data.table::fread(
+    file.path(args$results_dir, "coloc_pairwise_results.tsv.gz"),
+    select = c(
+      "unique_study_a", "unique_study_b", "ignore",
+      "PP.H0.abf", "PP.H1.abf", "PP.H2.abf", "PP.H3.abf", "PP.H4.abf",
+      "false_positive", "false_negative"
+    ),
+    showProgress = FALSE
+  )
   pairwise_colocs <- pairwise_colocs[!is.na(PP.H4.abf) & ignore == FALSE]
   print(paste("Found", nrow(pairwise_colocs), "pairwise colocs"))
 
@@ -849,9 +824,11 @@ load_data_into_coloc_pairs_db <- function(coloc_pairs_full_conn, coloc_pairs_sig
     pairwise_colocs <- pairwise_colocs[!is.na(study_extraction_a_id) & !is.na(study_extraction_b_id)]
   }
 
-  pairwise_colocs <- pairwise_colocs |>
-    dplyr::select(get_table_column_names(coloc_pairs_full_table)) |>
-    dplyr::arrange(study_extraction_a_id, study_extraction_b_id)
+  # Select and sort in place rather than with dplyr, to avoid copying the full table
+  coloc_pairs_full_columns <- get_table_column_names(coloc_pairs_full_table)
+  pairwise_colocs[, setdiff(names(pairwise_colocs), coloc_pairs_full_columns) := NULL]
+  data.table::setcolorder(pairwise_colocs, coloc_pairs_full_columns)
+  data.table::setorder(pairwise_colocs, study_extraction_a_id, study_extraction_b_id)
 
   DBI::dbAppendTable(coloc_pairs_full_conn, coloc_pairs_full_table$name, pairwise_colocs)
 
@@ -1064,6 +1041,10 @@ match_causal_snps_in_high_ld <- function(ld_conn, studies_conn, studies_db) {
   DBI::dbExecute(studies_conn, "DROP TABLE coloc_groups")
   DBI::dbExecute(studies_conn, studies_db$coloc_groups$query)
   DBI::dbAppendTable(studies_conn, "coloc_groups", studies_db$coloc_groups$data)
+
+  studies_db <- format_pleiotropy_scores(studies_db)
+  DBI::dbAppendTable(studies_conn, "variant_pleiotropy", studies_db$variant_pleiotropy$data)
+  DBI::dbAppendTable(studies_conn, "gene_pleiotropy", studies_db$gene_pleiotropy$data)
 
   return(studies_db)
 }

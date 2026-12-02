@@ -184,7 +184,7 @@ test_that("finemap: SNPs whose LBF disagrees with their P value are not chosen a
   expect_true(all(problematic$unique_study_id %in% finemapped$unique_study_id))
 })
 
-test_that("finemap: cis studies are relabelled trans when the credible set lead is over 1Mb away", {
+test_that("finemap: cis studies stay cis when the credible set lead is over 1Mb away", {
   paths <- local_block()
   write_index(dplyr::bind_rows(
     place_imputed("study_near", study_a, bp = causal_bp("causal_1"), cis_trans = cis_trans$cis_only),
@@ -196,21 +196,61 @@ test_that("finemap: cis studies are relabelled trans when the credible set lead 
 
   finemapped <- read_finemapped(paths)
   expect_true(all(finemapped$cis_trans[finemapped$study == "study_near"] == cis_trans$cis_only))
-  expect_true(all(finemapped$cis_trans[finemapped$study == "study_far"] == cis_trans$trans_only))
+  expect_true(all(finemapped$cis_trans[finemapped$study == "study_far"] == cis_trans$cis_only))
 })
 
-test_that("finemap: each credible set gets its own cis/trans label", {
+test_that("finemap: a phenotype-only batch, with no gene or ensg columns, keeps its NA cis/trans labels", {
   paths <- local_block()
-  # causal_1 is just over 1Mb from this bp, causal_2 is well within 1Mb of it
-  mixed_bp <- causal_bp("causal_1") + 1000001
-  write_index(place_imputed("study_mixed", study_a, bp = mixed_bp, cis_trans = cis_trans$cis_only), "imputed")
+  write_index(place_imputed("study_phenotype", study_a, cis_trans = NA), "imputed")
+  study_row <- studies_to_process_row("study_phenotype", data_formats$summary_stats, "unused")
+  write_studies_to_process(dplyr::select(study_row, -gene, -ensg))
 
   result <- run_finemap(paths)
   expect_step_succeeded(result, paths$finemapping_complete)
 
   finemapped <- read_finemapped(paths)
-  expect_equal(finemapped$cis_trans[finemapped$snp == causal_snp("causal_1")], cis_trans$trans_only)
-  expect_equal(finemapped$cis_trans[finemapped$snp == causal_snp("causal_2")], cis_trans$cis_only)
+  expect_gte(nrow(finemapped), 1)
+  expect_true(all(is.na(finemapped$cis_trans)))
+})
+
+test_that("finemap: trans QTL credible sets near the study's own gene become cis, cis ones stay cis", {
+  paths <- local_block()
+  # From gene_info.tsv: C1orf159 (chr1:1081818-1116361) is within 1Mb of both causal SNPs, PRKCZ
+  # (chr1:2050411-2185395) is over 1Mb from causal_1 but within 1Mb of causal_2, and DPM1 is on chr20
+  write_index(dplyr::bind_rows(
+    place_imputed("study_gene_near", study_a, cis_trans = cis_trans$trans_only),
+    place_imputed("study_gene_mixed", study_a, cis_trans = cis_trans$trans_only),
+    place_imputed("study_gene_other_chr", study_a, cis_trans = cis_trans$trans_only),
+    place_imputed("study_cis_far_from_gene", study_a, cis_trans = cis_trans$cis_only),
+    place_imputed("study_no_gene", study_a, bp = causal_bp("causal_1"), cis_trans = cis_trans$cis_only)
+  ), "imputed")
+  studies <- dplyr::bind_rows(
+    studies_to_process_row("study_gene_near", data_formats$besd, "unused", data_type = data_types$protein),
+    studies_to_process_row("study_gene_mixed", data_formats$besd, "unused", data_type = data_types$protein),
+    studies_to_process_row("study_gene_other_chr", data_formats$besd, "unused", data_type = data_types$protein),
+    studies_to_process_row("study_cis_far_from_gene", data_formats$besd, "unused", data_type = data_types$protein),
+    studies_to_process_row("study_no_gene", data_formats$besd, "unused", data_type = data_types$protein)
+  )
+  studies$ensg <- c("ENSG00000131591", NA, NA, NA, NA)
+  studies$gene <- c(NA, "PRKCZ", "DPM1", "DPM1", NA)
+  write_studies_to_process(studies)
+
+  result <- run_finemap(paths)
+  expect_step_succeeded(result, paths$finemapping_complete)
+
+  finemapped <- read_finemapped(paths)
+  label <- function(study_name, causal) {
+    return(finemapped$cis_trans[finemapped$study == study_name & finemapped$snp == causal_snp(causal)])
+  }
+  expect_equal(label("study_gene_near", "causal_1"), cis_trans$cis_only)
+  expect_equal(label("study_gene_near", "causal_2"), cis_trans$cis_only)
+  expect_equal(label("study_gene_mixed", "causal_1"), cis_trans$trans_only)
+  expect_equal(label("study_gene_mixed", "causal_2"), cis_trans$cis_only)
+  expect_equal(label("study_gene_other_chr", "causal_1"), cis_trans$trans_only)
+  expect_equal(label("study_gene_other_chr", "causal_2"), cis_trans$trans_only)
+  # tagged cis by the QTL source, so it stays cis even though its gene is on another chromosome
+  expect_true(all(finemapped$cis_trans[finemapped$study == "study_cis_far_from_gene"] == cis_trans$cis_only))
+  expect_true(all(finemapped$cis_trans[finemapped$study == "study_no_gene"] == cis_trans$cis_only))
 })
 
 test_that("finemap: a GWAS that does not match the LD matrix fails the step", {

@@ -371,6 +371,7 @@ rule create_results_db:
            --coloc_pairs_significant_db_file {coloc_pairs_significant_db_file} \
            --ld_db_file {ld_db_file} \
            --gwas_upload_db_file {gwas_upload_db_file} \
+           --map_version {PIPELINE_VERSION} \
            --completed_output_file {output.create_dbs_done_file}
        """
 

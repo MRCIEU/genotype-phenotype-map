@@ -63,6 +63,13 @@ parser <- argparser::add_argument(
   help = "Only recreate the studies DB, reading the existing LD DB and leaving every other DB untouched",
   flag = TRUE
 )
+parser <- argparser::add_argument(
+  parser,
+  "--map_version",
+  help = "Map version (run_pipeline.sh -v) to record in the studies DB's gpmap_version table",
+  type = "character",
+  default = Sys.getenv("PIPELINE_VERSION")
+)
 
 args <- argparser::parse_args(parser)
 
@@ -73,6 +80,9 @@ main <- function() {
   if (args$studies_db_only && !file.exists(args$ld_db_file)) {
     stop("--studies_db_only needs an existing LD DB: ", args$ld_db_file)
   }
+  if (is.na(args$map_version) || args$map_version == "") {
+    stop("--map_version (or the PIPELINE_VERSION environment variable) is required")
+  }
 
   if (file.exists(args$studies_db_file)) file.remove(args$studies_db_file)
   studies_conn <- duckdb::dbConnect(duckdb::duckdb(shared_home = TRUE), args$studies_db_file)
@@ -81,6 +91,12 @@ main <- function() {
     if (!is.null(table$indexes)) DBI::dbExecute(studies_conn, table$indexes)
     return()
   })
+  DBI::dbExecute(studies_conn, gpmap_version_table$query)
+  DBI::dbAppendTable(
+    studies_conn,
+    gpmap_version_table$name,
+    data.frame(map_version = args$map_version, created_at = Sys.time())
+  )
 
   if (args$studies_db_only) {
     # The existing LD DB is only read, to merge colocalising SNPs in high LD

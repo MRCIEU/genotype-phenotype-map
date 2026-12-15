@@ -324,6 +324,15 @@ additional_studies_tables <- list(
 )
 # nolint end
 
+# The map version (run_pipeline.sh -v) the studies db was built for, so the API and clients can report it
+gpmap_version_table <- list(
+  name = "gpmap_version",
+  query = "CREATE TABLE gpmap_version (
+    map_version TEXT NOT NULL,
+    created_at TIMESTAMP NOT NULL
+  )"
+)
+
 ld_table <- list(
   name = "ld",
   query = "CREATE TABLE ld (

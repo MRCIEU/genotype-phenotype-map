@@ -247,19 +247,24 @@ main <- function() {
       dplyr::mutate(file = gsub(data_dir, "", file), file_with_lbfs = gsub(data_dir, "", file_with_lbfs))
   } else {
     # Credible sets keep their extraction's cis/trans label from the QTL source, except trans credible sets within
-    # cis_max_distance_from_gene of their own gene, which become cis
+    # cis_max_distance_from_gene of their own gene, which become cis, and cis credible sets of genome-wide BESD studies
+    # further than that from their gene, which become trans
     studies_to_process_file <- pipeline_metadata_file_paths()$studies_to_process
     if (nrow(finemapped_results) > 0 && file.exists(studies_to_process_file)) {
       gene_positions <- vroom::vroom(
         studies_to_process_file,
-        col_types = vroom::cols_only(study_name = "c", data_type = "c", gene = "c", ensg = "c"),
+        col_types = vroom::cols_only(
+          study_name = "c", data_type = "c", data_format = "c", study_location = "c", gene = "c", ensg = "c"
+        ),
         show_col_types = FALSE
       ) |>
         load_study_gene_positions()
       finemapped_results <- finemapped_results |>
         dplyr::left_join(gene_positions, by = c("study" = "study_name")) |>
-        dplyr::mutate(cis_trans = cis_trans_by_gene_distance(cis_trans, chr, bp, gene_chr, gene_start, gene_stop)) |>
-        dplyr::select(-gene_chr, -gene_start, -gene_stop)
+        dplyr::mutate(
+          cis_trans = cis_trans_by_gene_distance(cis_trans, chr, bp, gene_chr, gene_start, gene_stop, genome_wide_besd)
+        ) |>
+        dplyr::select(-gene_chr, -gene_start, -gene_stop, -genome_wide_besd)
     }
 
     finemapped_results <- dplyr::bind_rows(existing_finemapped_results, finemapped_results) |>

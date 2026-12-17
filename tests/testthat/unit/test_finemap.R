@@ -253,6 +253,41 @@ test_that("finemap: trans QTL credible sets near the study's own gene become cis
   expect_true(all(finemapped$cis_trans[finemapped$study == "study_no_gene"] == cis_trans$cis_only))
 })
 
+test_that("finemap: cis credible sets of genome-wide BESD studies over 1Mb from their gene become trans", {
+  paths <- local_block()
+  # From gene_info.tsv: PRKCZ (chr1:2050411-2185395) is over 1Mb from causal_1 but within 1Mb of causal_2
+  besd_dir <- withr::local_tempdir()
+  jsonlite::write_json(list(cis_trans = "cis_trans"), file.path(besd_dir, "genome_wide.json"), auto_unbox = TRUE)
+  jsonlite::write_json(list(cis_trans = "cis"), file.path(besd_dir, "cis_only.json"), auto_unbox = TRUE)
+  write_index(dplyr::bind_rows(
+    place_imputed("study_genome_wide", study_a, cis_trans = cis_trans$cis_only),
+    place_imputed("study_cis_only", study_a, cis_trans = cis_trans$cis_only)
+  ), "imputed")
+  studies <- dplyr::bind_rows(
+    studies_to_process_row(
+      "study_genome_wide", data_formats$besd, file.path(besd_dir, "genome_wide"), data_type = data_types$protein
+    ),
+    studies_to_process_row(
+      "study_cis_only", data_formats$besd, file.path(besd_dir, "cis_only"), data_type = data_types$protein
+    )
+  )
+  studies$gene <- "PRKCZ"
+  write_studies_to_process(studies)
+
+  result <- run_finemap(paths)
+  expect_step_succeeded(result, paths$finemapping_complete)
+
+  finemapped <- read_finemapped(paths)
+  label <- function(study_name, causal) {
+    return(finemapped$cis_trans[finemapped$study == study_name & finemapped$snp == causal_snp(causal)])
+  }
+  expect_equal(label("study_genome_wide", "causal_1"), cis_trans$trans_only)
+  expect_equal(label("study_genome_wide", "causal_2"), cis_trans$cis_only)
+  # a cis-only BESD file keeps its source's cis label, however far from the gene
+  expect_equal(label("study_cis_only", "causal_1"), cis_trans$cis_only)
+  expect_equal(label("study_cis_only", "causal_2"), cis_trans$cis_only)
+})
+
 test_that("finemap: a GWAS that does not match the LD matrix fails the step", {
   paths <- local_block()
   duplicated_rows <- dplyr::bind_rows(study_a, study_a[1:5, ]) |> dplyr::arrange(BP)

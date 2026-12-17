@@ -957,7 +957,7 @@ load_data_into_ld_db <- function(ld_conn, studies_db, all_relevant_snps) {
   all_relevant_snps <- all_relevant_snps$association_snps[variant_type == variant_types$common]
   relevant_ld_blocks <- unique(studies_db$study_extractions$data$ld_block)
 
-  ld_data <- parallel::mclapply(relevant_ld_blocks, mc.cores = 25, \(relevant_ld_block) {
+  ld_data <- parallel::mclapply(relevant_ld_blocks, mc.cores = 5, \(relevant_ld_block) {
     gc()
     return(tryCatch(
       {

@@ -588,12 +588,16 @@ build_gene_name_lookup <- function(gene_annotations) {
   return(tibble::as_tibble(lookup))
 }
 
-# A QTL credible set tagged trans becomes cis when its lead SNP is within this distance of its own gene's body
+# A QTL credible set tagged trans becomes cis when its lead SNP is within this distance of its own gene's body (and,
+# for genome-wide BESD studies, a cis one further away becomes trans)
 cis_max_distance_from_gene <- 1000000
 
 #' Gene body (GRCh38, from gene_info.tsv) for each QTL study, matched on ensg first and then on gene symbol or alias,
 #' the same way create_db_from_results.R assigns studies.gene_id. Methylation and gene-less studies get NA.
-#' @param studies data.frame with study_name and data_type columns, and gene and ensg columns if any study has them
+#' genome_wide_besd is TRUE for BESD studies whose metadata .json has cis_trans = "cis_trans" (deCODE, UKB-PPP): their
+#' cis label covers the whole LD block of the top hit in the +-2Mb SMR window, however far it reaches.
+#' @param studies data.frame with study_name, data_type, data_format and study_location columns, and gene and ensg
+#'   columns if any study has them
 load_study_gene_positions <- function(studies) {
   # only QTLs have a gene, and a batch without BESD studies has no ensg column
   studies <- dplyr::filter(studies, data_type %in% qtl_data_types)
@@ -603,6 +607,12 @@ load_study_gene_positions <- function(studies) {
   if (!"ensg" %in% colnames(studies)) {
     studies <- dplyr::mutate(studies, ensg = NA_character_)
   }
+
+  besd_metadata_files <- unique(paste0(studies$study_location[studies$data_format == data_formats$besd], ".json"))
+  is_genome_wide <- vapply(besd_metadata_files, function(file) {
+    return(file.exists(file) && identical(jsonlite::fromJSON(file)$cis_trans, cis_trans$cis_trans))
+  }, logical(1))
+  genome_wide_besd_files <- besd_metadata_files[is_genome_wide]
 
   gene_info <- vroom::vroom(file.path(variant_annotation_dir, "gene_info.tsv"), show_col_types = FALSE) |>
     dplyr::select(ensembl_id, gene, gene_alias, chr, start, stop)
@@ -626,17 +636,22 @@ load_study_gene_positions <- function(studies) {
       dplyr::select(gene_info, ensembl_id, gene_chr = chr, gene_start = start, gene_stop = stop),
       by = "ensembl_id"
     ) |>
-    dplyr::select(study_name, gene_chr, gene_start, gene_stop)
+    dplyr::mutate(
+      genome_wide_besd = data_format == data_formats$besd & paste0(study_location, ".json") %in% genome_wide_besd_files
+    ) |>
+    dplyr::select(study_name, gene_chr, gene_start, gene_stop, genome_wide_besd)
   return(gene_positions)
 }
 
 #' A trans credible set becomes cis if bp is within cis_max_distance_from_gene of the gene body.
-#' cis labels from the QTL source are kept, however far from the gene. Rows with no current label (non-QTL studies)
-#' or no gene position keep their current label.
-cis_trans_by_gene_distance <- function(current_cis_trans, chr, bp, gene_chr, gene_start, gene_stop) {
+#' cis labels from the QTL source are kept, however far from the gene, except for genome-wide BESD studies, whose cis
+#' credible sets become trans when bp is further than cis_max_distance_from_gene from the gene body. Rows with no
+#' current label (non-QTL studies) or no gene position keep their current label.
+cis_trans_by_gene_distance <- function(current_cis_trans, chr, bp, gene_chr, gene_start, gene_stop, genome_wide_besd) {
   distance_from_gene <- pmax(gene_start - bp, bp - gene_stop, 0)
   is_cis <- as.character(chr) == as.character(gene_chr) & distance_from_gene <= cis_max_distance_from_gene
   new_cis_trans <- ifelse(is_cis, cis_trans$cis_only, cis_trans$trans_only)
-  keep_current <- is.na(current_cis_trans) | current_cis_trans == cis_trans$cis_only | is.na(gene_chr) | is.na(bp)
+  keep_source_cis <- current_cis_trans == cis_trans$cis_only & !dplyr::coalesce(genome_wide_besd, FALSE)
+  keep_current <- is.na(current_cis_trans) | keep_source_cis | is.na(gene_chr) | is.na(bp)
   return(ifelse(keep_current, current_cis_trans, new_cis_trans))
 }

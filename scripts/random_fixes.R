@@ -2389,7 +2389,10 @@ remove_imputations_missing_imputed_column <- function() {
 # Fixes cis blocks that the pre-4-Oct-2026 finemap bug set entirely to trans, neighbouring LD blocks inside the cis
 # window, and UKB-PPP studies whose .epi probe positions are GRCh37. Only rows labelled cis or trans with a gene
 # position change. Every changed row is written to log_file (with its old label) so the change can be reverted.
-# Run with dry_run = TRUE first; compile_results.R and create_db_from_results.R need rerunning afterwards.
+# Run with dry_run = TRUE first, and only while the pipeline is not finemapping; patch study_extractions.tsv.gz with
+# relabel_study_extractions_from_log() (or rerun compile_results.R) and rerun create_db_from_results.R afterwards.
+# Dec 2026: rerun after the rule started turning genome-wide BESD (deCODE, UKB-PPP) cis credible sets over 1Mb from
+# their gene trans, which the whole-LD-block cis extraction had tagged cis up to 25Mb away.
 relabel_finemapped_cis_trans_by_gene_distance <- function(
   dry_run = TRUE,
   mc.cores = 20,
@@ -2399,13 +2402,21 @@ relabel_finemapped_cis_trans_by_gene_distance <- function(
     "{format(Sys.time(), '%Y%m%d_%H%M')}.tsv"
   )
 ) {
+  # [f] stops pgrep matching the sh -c that system() runs it in
+  finemap_pids <- suppressWarnings(system("pgrep -f '[f]inemap_studies_in_ld_block.R'", intern = TRUE))
+  if (!dry_run && length(finemap_pids) > 0) {
+    stop("finemap_studies_in_ld_block.R is running, and would overwrite the relabelled finemapped_studies.tsv files")
+  }
   gene_positions <- vroom::vroom(
     studies_processed_file,
-    col_types = vroom::cols_only(study_name = "c", data_type = "c", gene = "c", ensg = "c"),
+    col_types = vroom::cols_only(
+      study_name = "c", data_type = "c", data_format = "c", study_location = "c", gene = "c", ensg = "c"
+    ),
     show_col_types = FALSE
   ) |>
     load_study_gene_positions()
   message(glue::glue("{sum(!is.na(gene_positions$gene_chr))} / {nrow(gene_positions)} studies have a gene position"))
+  message(glue::glue("{sum(gene_positions$genome_wide_besd)} genome-wide BESD studies"))
 
   ld_blocks <- vroom::vroom("../pipeline_steps/data/ld_blocks.tsv", show_col_types = FALSE)
   ld_info <- construct_ld_block(ld_blocks$ancestry, ld_blocks$chr, ld_blocks$start, ld_blocks$stop)
@@ -2416,14 +2427,18 @@ relabel_finemapped_cis_trans_by_gene_distance <- function(
     if (!file.exists(finemapped_studies_file)) {
       return(NULL)
     }
+    # altrep = FALSE, so the log rows aren't read lazily from the file after it is rewritten below
     finemapped_studies <- vroom::vroom(
       finemapped_studies_file,
       show_col_types = FALSE,
-      col_types = finemapped_column_types
+      col_types = finemapped_column_types,
+      altrep = FALSE
     )
     relabelled <- finemapped_studies |>
       dplyr::left_join(gene_positions, by = c("study" = "study_name")) |>
-      dplyr::mutate(new_cis_trans = cis_trans_by_gene_distance(cis_trans, chr, bp, gene_chr, gene_start, gene_stop))
+      dplyr::mutate(new_cis_trans = cis_trans_by_gene_distance(
+        cis_trans, chr, bp, gene_chr, gene_start, gene_stop, genome_wide_besd
+      ))
     if (nrow(relabelled) != nrow(finemapped_studies)) {
       stop(glue::glue("{block}: row count changed after joining gene positions"))
     }
@@ -2487,13 +2502,6 @@ load_cis_tagged_extraction_keys <- function(mc.cores = 20) {
   return(keys)
 }
 
-stop_if_finemap_is_running <- function() {
-  if (system("pgrep -f finemap_studies_in_ld_block.R", ignore.stdout = TRUE) == 0) {
-    stop("finemap_studies_in_ld_block.R is running, and it rewrites finemapped_studies.tsv. Rerun when it has finished")
-  }
-  return(invisible(NULL))
-}
-
 # One-off (Nov 2026): cis labels from the QTL source are kept, however far a credible set is from its gene (the rule
 # finemap now applies). Earlier finemap code turned cis credible sets trans when they were 1Mb or more from the
 # extraction's lead SNP, and relabel_finemapped_cis_trans_by_gene_distance() (applied 2026-11-24) turned them trans
@@ -2508,7 +2516,6 @@ restore_source_cis_in_finemapped_studies <- function(
     "{format(Sys.time(), '%Y%m%d_%H%M')}.tsv"
   )
 ) {
-  if (!dry_run) stop_if_finemap_is_running()
   cis_tagged_keys <- load_cis_tagged_extraction_keys(mc.cores)
 
   ld_blocks <- vroom::vroom("../pipeline_steps/data/ld_blocks.tsv", show_col_types = FALSE)
@@ -2607,6 +2614,71 @@ restore_source_cis_in_study_extractions <- function(
   }
   original <- study_extractions
   study_extractions$cis_trans[to_restore] <- cis_trans$cis_only
+  vroom::vroom_write(study_extractions, patched_file, delim = "\t", quote = "none", escape = "none", na = "NA")
+
+  patched <- read_as_text(patched_file)
+  other_columns <- setdiff(colnames(original), "cis_trans")
+  if (!identical(as.data.frame(original[other_columns]), as.data.frame(patched[other_columns]))) {
+    stop(glue::glue("Columns other than cis_trans changed in {patched_file}; {study_extractions_file} is unchanged"))
+  }
+  n_changed <- sum(original$cis_trans != patched$cis_trans)
+  if (n_changed != nrow(changes)) {
+    stop(glue::glue("{n_changed} cis_trans values changed, not {nrow(changes)}; {study_extractions_file} is unchanged"))
+  }
+
+  file.rename(patched_file, study_extractions_file)
+  message(glue::glue("Patched {study_extractions_file} (original kept as {backup_file})"))
+  return(invisible(changes))
+}
+
+
+# One-off (Dec 2026): apply a relabel_finemapped_cis_trans_by_gene_distance() log to a results version's
+# study_extractions.tsv.gz, instead of recompiling it, as only the cis_trans column changes. Rows are matched on
+# unique_study_id and must still have the log's old label. Every column is read and written as text, so nothing else is
+# reformatted, and the patched file is checked to differ from the original in exactly the relabelled cis_trans values.
+# The original is kept as study_extractions_pre_cis_relabel.tsv.gz. Rerun create_db_from_results.R --studies_db_only
+# for the version afterwards.
+relabel_study_extractions_from_log <- function(version_results_dir, relabel_log_file, dry_run = TRUE) {
+  study_extractions_file <- file.path(version_results_dir, "study_extractions.tsv.gz")
+  backup_file <- file.path(version_results_dir, "study_extractions_pre_cis_relabel.tsv.gz")
+  patched_file <- file.path(version_results_dir, "study_extractions_patched.tsv.gz")
+  read_as_text <- function(file) {
+    return(vroom::vroom(
+      file,
+      delim = "\t",
+      col_types = vroom::cols(.default = "c"),
+      na = character(),
+      quote = "",
+      trim_ws = FALSE,
+      show_col_types = FALSE
+    ))
+  }
+
+  relabel_log <- read_as_text(relabel_log_file)
+  study_extractions <- read_as_text(study_extractions_file)
+  log_row <- match(study_extractions$unique_study_id, relabel_log$unique_study_id)
+  to_relabel <- !is.na(log_row)
+  new_labels <- relabel_log$new_cis_trans[log_row[to_relabel]]
+  if (any(study_extractions$cis_trans[to_relabel] != relabel_log$old_cis_trans[log_row[to_relabel]])) {
+    stop(glue::glue("Some study_extractions cis_trans labels don't match the old labels in {relabel_log_file}"))
+  }
+  changes <- study_extractions[to_relabel, ] |>
+    dplyr::select(ld_block, unique_study_id, study, chr, bp, old_cis_trans = cis_trans) |>
+    dplyr::mutate(new_cis_trans = new_labels)
+  message(glue::glue(
+    "{ifelse(dry_run, 'Dry run: would relabel', 'Relabelling')} {nrow(changes)} of {nrow(study_extractions)} ",
+    "study_extractions rows ({nrow(relabel_log)} credible sets in the log)"
+  ))
+  print(changes |> dplyr::count(source = sub("-.*", "", study), old_cis_trans, new_cis_trans))
+  if (dry_run || nrow(changes) == 0) {
+    return(invisible(changes))
+  }
+
+  if (!file.exists(backup_file)) {
+    file.copy(study_extractions_file, backup_file, copy.date = TRUE)
+  }
+  original <- study_extractions
+  study_extractions$cis_trans[to_relabel] <- new_labels
   vroom::vroom_write(study_extractions, patched_file, delim = "\t", quote = "none", escape = "none", na = "NA")
 
   patched <- read_as_text(patched_file)

@@ -19,7 +19,7 @@ params:
   # If false, drop trans QTL markers from the API coloc results (cis and complex-trait rows kept).
   # Outputs are suffixed with _notrans so both modes can be compared.
   include_trans: true
-  # gpmapr API to query: "local" (localhost:8000) or "production" (public API, 1.0.0 data)
+  # gpmapr API to query: "local" (localhost:8000) or "production" (public API)
   api: "local"
 ---
 
@@ -95,16 +95,22 @@ indications_cache <- ti_file("gpmap_indications.rda")
 indications_rare_cache <- ti_file("gpmap_indications_rarevariants.rda")
 
 # Trait metadata (single cheap call); maps trait names to ids for the API pulls
-gpmapr::select_api(params$api)
-gpmap_all_traits <- gpmapr::all_traits()
+gpmap_urls <- c(local = "http://localhost:8000", production = "https://gpmap.opengwas.io/api")
+options(gpmap_url = gpmap_urls[[params$api]])
+gpmap_all_traits <- gpmapr::all_traits() |> dplyr::rename(trait = pipeline_id)
 traits_ids <- gpmap_all_traits |> dplyr::filter(trait %in% gpmap_traits, variant_type == "Common")
 traits_ids_rare <- gpmap_all_traits |> dplyr::filter(trait %in% gpmap_traits, variant_type == "Rare Exome")
 
 if (recompute_api || !file.exists(indications_cache)) {
-  # Pull all coloc groups with indication traits (slow)
-  trait_colocs <- lapply(traits_ids$id, gpmapr::trait)
+  # Pull all coloc groups with indication traits (slow). The API allows 60 requests a minute, longer than gpmapr's
+  # 429 backoff waits in total, so pace the pulls
+  pull_trait <- function(trait_id) {
+    Sys.sleep(1)
+    return(gpmapr::trait(trait_id))
+  }
+  trait_colocs <- lapply(traits_ids$id, pull_trait)
   names(trait_colocs) <- traits_ids$trait
-  trait_colocs_rare <- lapply(traits_ids_rare$id, gpmapr::trait)
+  trait_colocs_rare <- lapply(traits_ids_rare$id, pull_trait)
   names(trait_colocs_rare) <- traits_ids_rare$trait
   save(trait_colocs, file = indications_cache)
   save(trait_colocs_rare, file = indications_rare_cache)

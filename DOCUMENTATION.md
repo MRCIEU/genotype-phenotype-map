@@ -143,6 +143,8 @@ Pre-existing (you must provide):
 | `static_web/opengwas_ids.json`, `phenotype_id_map.json`, `robots.txt`, `sitemap.xml`, `pipeline_summary.html` | `create_static_web_files.R` |
 | `static_web/svgs/` | `create_static_web_files.R` (via `prepare_svg_files_for_use`) |
 
+The map version (`run_pipeline.sh -v <version>`, `current` by default) is recorded in the `gpmap_version` table of `studies.db`, and the API reports it from `/v1/info/version`. `scripts/sync_to_servers.R --db_bucket` uploads the served db files to `db/<map_version>/` in the public `gp_map_public` bucket (`ORACLE_PUBLIC_BUCKET_NAME`), so any map version can be run locally with the API's `scripts/gpmap_local.sh`. It refuses to upload `current`.
+
 ---
 
 ## Concepts

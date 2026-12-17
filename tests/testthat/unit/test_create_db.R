@@ -58,6 +58,7 @@ run_create_db <- function(scenario_dir, ...) {
     "--results_dir", scenario_dir,
     db_args,
     "--completed_output_file", file.path(scenario_dir, "create_dbs_done"),
+    "--map_version", "test-version",
     ...
   ))
 }
@@ -90,6 +91,12 @@ test_that("create_db: all DBs are created from the compiled results", {
     count <- db_query(db_path(baseline_dir, "gwas_upload"), glue::glue("SELECT count(*) AS n FROM {table$name}"))$n
     expect_equal(count, 0, info = table$name)
   }
+})
+
+test_that("create_db: the map version is recorded in the studies DB", {
+  gpmap_version <- db_query(baseline_studies_db, "SELECT * FROM gpmap_version")
+  expect_equal(nrow(gpmap_version), 1)
+  expect_equal(gpmap_version$map_version, "test-version")
 })
 
 test_that("create_db: studies without any extractions are left out", {

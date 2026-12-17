@@ -20,6 +20,13 @@ parser <- argparser::add_argument(
 )
 parser <- argparser::add_argument(
   parser,
+  "--db_bucket",
+  help = "Upload database files to the public Oracle bucket, under db/<map_version>/",
+  type = "logical",
+  flag = TRUE
+)
+parser <- argparser::add_argument(
+  parser,
   "--static_web_files",
   help = "Sync static web files",
   type = "logical",
@@ -72,6 +79,7 @@ api_server_db_dir <- "/home/opc/gpmap_data/db"
 
 main <- function() {
   if (args$all_files || args$db_files) sync_db_files()
+  if (args$all_files || args$db_bucket) sync_db_files_to_bucket()
   if (args$all_files || args$static_web_files) sync_static_web_files()
   if (args$all_files || args$upload_server_data) sync_upload_server_data()
   if (args$all_files || args$summary_stats) sync_summary_stats()
@@ -125,6 +133,56 @@ sync_db_files <- function() {
     }
 
     run_rsync(src_path, oracle_api_server, dest_path)
+  }
+  return()
+}
+
+# Uploads the same db files as sync_db_files(), under the names the API serves them as, to
+# db/<map_version>/ in the public bucket, so any map version can be downloaded and run locally
+sync_db_files_to_bucket <- function() {
+  studies_db_file <- file.path(args$results_dir, "studies.db")
+  conn <- duckdb::dbConnect(duckdb::duckdb(), studies_db_file, read_only = TRUE)
+  map_version <- tryCatch(
+    DBI::dbGetQuery(conn, "SELECT map_version FROM gpmap_version LIMIT 1")$map_version,
+    error = function(e) NULL
+  )
+  DBI::dbDisconnect(conn, shutdown = TRUE)
+
+  if (length(map_version) != 1) {
+    stop(paste("No map version found in the gpmap_version table of", studies_db_file))
+  }
+  if (map_version == "current") {
+    stop("Not uploading map version 'current' to the public bucket, run the pipeline with -v <version>")
+  }
+
+  message(glue::glue("uploading db files for map version {map_version} to the {oracle_public_bucket_name} bucket"))
+  db_files <- list(
+    "studies.db" = "studies.db",
+    "coloc_pairs.db" = "coloc_pairs.db",
+    "associations.db" = "associations.db",
+    "associations_full_small.db" = "associations_full.db",
+    "ld.db" = "ld.db"
+  )
+
+  for (src_file in names(db_files)) {
+    src_path <- file.path(args$results_dir, src_file)
+    if (!file.exists(src_path)) {
+      warning(paste("Source file does not exist:", src_path))
+      next
+    }
+
+    cmd <- paste(
+      "oci os object put",
+      "--bucket-name", shQuote(oracle_public_bucket_name),
+      "--name", shQuote(glue::glue("db/{map_version}/{db_files[[src_file]]}")),
+      "--file", shQuote(src_path),
+      "--force"
+    )
+    message(paste("Running:", cmd))
+    status <- system(cmd, wait = TRUE)
+    if (status != 0) {
+      stop(paste("Failed to upload", src_path, "to the public bucket"))
+    }
   }
   return()
 }

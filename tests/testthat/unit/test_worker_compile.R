@@ -272,3 +272,104 @@ test_that("worker compile: compiled_compare_updates.json keeps ld_blocks as arra
   )
   expect_equal(without_compares, with_compares)
 })
+
+rare_snp <- "1:5000_A_G"
+unannotated_rare_snp <- "1:6000_C_T"
+
+#' block_shared has two rare result groups: the worker's rare half, upload_1's rare half and GP map study ext_r at
+#' rare_snp (annotated and flipped), and the worker and ext_s at unannotated_rare_snp
+write_rare_scenario <- function() {
+  vep_file <- file.path(variant_annotation_dir, "vep_annotations_hg38.tsv.gz")
+  vep <- read_tsv(vep_file)
+  vroom::vroom_write(
+    dplyr::bind_rows(vep, data.frame(snp = rare_snp, rsid = "rs3", display_snp = NA, flipped = TRUE)),
+    vep_file
+  )
+
+  upload_rare_file <- file.path(extracted_study_dir, "rare", "standardised", "EUR_1_5000.tsv.gz")
+  dir.create(dirname(upload_rare_file), recursive = TRUE, showWarnings = FALSE)
+  vroom::vroom_write(
+    data.frame(SNP = c(rare_snp, unannotated_rare_snp), BETA = 0.2, SE = 0.05, P = 1e-6, EAF = 0.002),
+    upload_rare_file
+  )
+
+  gp_map_paths <- main_pipeline_ld_block_file_paths(block_shared)
+  dir.create(gp_map_paths$ld_block_data, recursive = TRUE, showWarnings = FALSE)
+  withr::defer(unlink(gp_map_paths$rare_significant_variants), envir = parent.frame())
+  vroom::vroom_write(
+    data.frame(
+      study = c("ext_r", "ext_r", "ext_s"),
+      unique_study_id = c("ext_r_EUR_1_5000", "ext_r_EUR_1_7000", "ext_s_EUR_1_6000"),
+      SNP = c(rare_snp, "1:7000_A_C", unannotated_rare_snp),
+      BP = c(5000, 7000, 6000),
+      P = 1e-5,
+      BETA = 0.3,
+      SE = 0.05,
+      EAF = 0.004,
+      GENE = "GENE1"
+    ),
+    gp_map_paths$rare_significant_variants
+  )
+
+  rare_ids <- function(studies, snp) {
+    bp_alleles <- gsub("_", "-", sub("^[0-9]+:", "", snp))
+    return(paste(paste0(studies, "_EUR_1_", bp_alleles), collapse = ", "))
+  }
+  vroom::vroom_write(
+    data.frame(
+      traits = c(
+        rare_ids(c("upload_3-rare", "ext_r", "upload_1-rare"), rare_snp),
+        rare_ids(c("upload_3-rare", "ext_s"), unannotated_rare_snp)
+      ),
+      candidate_snp = c(rare_snp, unannotated_rare_snp),
+      min_ps = c("1e-06, 1e-05, 2e-06", "1e-06, 1e-05"),
+      genes = c("NA, GENE1, NA", "NA, GENE1"),
+      ld_block = block_shared,
+      files = c(
+        paste(upload_rare_file, "NA", "/other/upload_1/rare/standardised/EUR_1_5000.tsv.gz", sep = ", "),
+        paste(upload_rare_file, "NA", sep = ", ")
+      )
+    ),
+    ld_block_file_paths(block_shared)$compare_rare_results
+  )
+  return(invisible(NULL))
+}
+
+test_that("worker compile: rare results at annotated variants, with their extractions, associations and compares", {
+  local_worker_compile()
+  write_compare_scenario()
+  write_rare_scenario()
+
+  results <- compile_results(worker_gwas_info(c("upload_1", "upload_2")))
+  rare_results <- results$rare_results
+  expect_equal(unique(rare_results$snp), rare_snp)
+  expect_setequal(rare_results$study, c("upload_3-rare", "ext_r", "upload_1-rare"))
+  expect_equal(length(unique(rare_results$rare_result_group_id)), 1)
+  expect_equal(rare_results$gene[rare_results$study == "ext_r"], "GENE1")
+  compiled_rare_results <- read_tsv(file.path(extracted_study_dir, "compiled_rare_results.tsv"))
+  expect_equal(nrow(compiled_rare_results), 3)
+
+  rare_extraction <- dplyr::filter(results$study_extractions, study == "upload_3-rare")
+  expect_equal(rare_extraction$unique_study_id, "upload_3-rare_EUR_1_5000-A-G")
+  expect_equal(rare_extraction$snp, rare_snp)
+  expect_equal(rare_extraction$bp, 5000)
+  expect_equal(rare_extraction$ld_block, block_shared)
+  expect_true("upload_3" %in% results$study_extractions$study)
+
+  # effects are flipped onto the non-reference allele; compared uploads' rare halves get no associations
+  associations <- dplyr::filter(results$associations, snp == rare_snp)
+  expect_setequal(associations$study_name, c("upload_3-rare", "ext_r"))
+  upload_row <- associations[associations$study_name == "upload_3-rare", ]
+  expect_equal(upload_row$beta, -0.2, tolerance = 1e-9)
+  expect_equal(upload_row$eaf, 0.998, tolerance = 1e-9)
+  expect_false(upload_row$imputed)
+  gp_map_row <- associations[associations$study_name == "ext_r", ]
+  expect_equal(gp_map_row$beta, -0.3, tolerance = 1e-9)
+  expect_equal(gp_map_row$p, 1e-5)
+  expect_false(any(results$associations$snp == unannotated_rare_snp))
+
+  upload_1 <- results$compare_updates[[1]]
+  upload_2 <- results$compare_updates[[2]]
+  expect_setequal(upload_1$rare_results$study, c("upload_3-rare", "ext_r", "upload_1-rare"))
+  expect_equal(nrow(upload_2$rare_results), 0)
+})

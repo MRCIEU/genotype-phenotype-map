@@ -69,6 +69,29 @@ test_that("Pipeline worker runs for TSV file", {
     }
   }
 
+  # the upload has EAF, so its rare half is extracted and labelled as its own study
+  worker_extracted_studies <- list.files(
+    ld_block_data_dir,
+    pattern = "^extracted_studies.tsv$",
+    recursive = TRUE,
+    full.names = TRUE
+  ) |>
+    lapply(function(file) vroom::vroom(file, show_col_types = FALSE, col_types = vroom::cols(.default = "c"))) |>
+    dplyr::bind_rows()
+  rare_half <- paste0(gwas_info$metadata$guid, "-rare")
+  expect_true(rare_half %in% worker_extracted_studies$study, info = "The upload's rare half should be extracted")
+  expect_true(
+    all(worker_extracted_studies$variant_type[worker_extracted_studies$study == rare_half] == variant_types$rare_wgs)
+  )
+  expect_true(
+    all(worker_extracted_studies$study %in% c(gwas_info$metadata$guid, rare_half)),
+    info = "Every worker extraction should be labelled with the upload's common or rare half"
+  )
+  expect_true(
+    file.exists(glue::glue("{extracted_study_dir}/compiled_rare_results.tsv")),
+    info = "Compiled rare results file should exist"
+  )
+
   compiled_coloc_pairwise_results <- vroom::vroom(
     glue::glue("{extracted_study_dir}/compiled_coloc_pairwise_results.tsv"),
     show_col_types = FALSE

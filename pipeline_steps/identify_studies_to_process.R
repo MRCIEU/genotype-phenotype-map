@@ -8,7 +8,8 @@ study_list <- vroom::vroom(
   show_col_types = F,
   col_types = vroom::cols(
     processing_complete = vroom::col_logical(),
-    extract_all_ld_blocks = vroom::col_logical()
+    extract_all_ld_blocks = vroom::col_logical(),
+    rare_variant_type = vroom::col_character()
   )
 )
 studies_to_ignore <- vroom::vroom("data/ignore_studies.tsv", delim = "\t", show_col_types = F)
@@ -21,7 +22,8 @@ if (!is.na(TEST_RUN)) {
     show_col_types = F,
     col_types = vroom::cols(
       processing_complete = vroom::col_logical(),
-      extract_all_ld_blocks = vroom::col_logical()
+      extract_all_ld_blocks = vroom::col_logical(),
+      rare_variant_type = vroom::col_character()
     )
   )
 }
@@ -132,6 +134,16 @@ validate_study_list <- function(study_list) {
   }
   if (!all(study_list$extract_all_ld_blocks %in% c(TRUE, FALSE))) {
     stop("Error: extract_all_ld_blocks must be TRUE or FALSE for all study_list rows")
+  }
+  if (!"rare_variant_type" %in% colnames(study_list)) {
+    stop("Error: study_list must include a rare_variant_type column")
+  }
+  rare_variant_types <- setdiff(unlist(variant_types), variant_types$common)
+  if (!all(is.na(study_list$rare_variant_type) | study_list$rare_variant_type %in% rare_variant_types)) {
+    stop("Error: rare_variant_type must be empty or one of: ", paste(rare_variant_types, collapse = ", "))
+  }
+  if (any(!is.na(study_list$rare_variant_type) & study_list$data_format != data_formats$summary_stats)) {
+    stop("Error: rare_variant_type can only be set on summary_stats study_list rows")
   }
 }
 
@@ -468,7 +480,7 @@ calculate_summary_stats_studies_to_process <- function(entries) {
       return(as.character(jsonlite::toJSON(cols, auto_unbox = TRUE)))
     }, character(1))
 
-    return(data.frame(
+    summary_stats_studies <- data.frame(
       data_type = entry[["data_type"]],
       data_format = entry[["data_format"]],
       source = summary_metadata$source,
@@ -493,7 +505,20 @@ calculate_summary_stats_studies_to_process <- function(entries) {
       extract_all_ld_blocks = as.logical(entry[["extract_all_ld_blocks"]]),
       file_type = summary_metadata$file_type,
       column_names = column_names_json
-    ))
+    )
+
+    # A GWAS with rare variants is also processed as {name}-rare, which shares {name}'s trait
+    if (is.na(entry[["rare_variant_type"]])) {
+      return(summary_stats_studies)
+    }
+    rare_studies <- summary_stats_studies |>
+      dplyr::mutate(
+        study_name = paste0(study_name, "-rare"),
+        variant_type = entry[["rare_variant_type"]],
+        extracted_location = paste0(data_dir, "study/", study_name, "/"),
+        extract_all_ld_blocks = FALSE
+      )
+    return(dplyr::bind_rows(summary_stats_studies, rare_studies))
   }) |>
     dplyr::bind_rows()
 

@@ -295,6 +295,88 @@ test_that("extract summary_stats: worker uploads are read from study_metadata.js
   expect_false(dir.exists(file.path(worker_dir, "svgs")))
 })
 
+#' summary_stats_gwas() with only common variants, except 20 rare ones in the second block, one of them a 1e-9 hit
+rare_summary_stats_gwas <- function() {
+  gwas <- dplyr::mutate(summary_stats_gwas(), EAF = pmin(pmax(EAF, 0.05), 0.95))
+  bounds <- block_bounds(second_block)
+  rare_rows <- which(gwas$BP > bounds$start & gwas$BP < bounds$stop)[1:20]
+  gwas$EAF[rare_rows] <- c(rep(0.002, 10), rep(0.999, 10))
+  gwas$P[rare_rows[5]] <- 1e-9
+  return(gwas)
+}
+
+test_that("extract summary_stats: the rare half keeps only rare variants, with no SVGs or full extractions", {
+  local_block()
+  study_row <- summary_stats_study(
+    rare_summary_stats_gwas(),
+    study_name = "unit-summary-stats-rare",
+    variant_type = variant_types$rare_wgs,
+    extract_all_ld_blocks = TRUE
+  )
+
+  result <- run_summary_stats(study_row)
+  expect_step_succeeded(result, extracted_output_file(study_row))
+
+  extracted_snps <- read_extracted_snps(study_row)
+  expect_equal(extracted_snps$ld_block, second_block)
+  expect_equal(extracted_snps$log_p, 9)
+  extraction <- read_tsv(extracted_snps$file)
+  expect_equal(nrow(extraction), 20)
+  expect_true(all(extraction$EAF <= 0.01 | 1 - extraction$EAF <= 0.01))
+  expect_false(file.exists(file.path(study_row$extracted_location, "svgs/full.zip")))
+})
+
+test_that("extract summary_stats: the rare half of a GWAS without EAF is an empty extraction", {
+  local_block()
+  for (eaf in c("missing", "all_na")) {
+    gwas <- rare_summary_stats_gwas()
+    column_names <- standard_column_names
+    if (eaf == "missing") {
+      gwas <- dplyr::select(gwas, -EAF)
+      column_names <- '{"CHR":"CHR","BP":"BP","EA":"EA","OA":"OA","P":"P","BETA":"BETA","SE":"SE"}'
+    } else {
+      gwas$EAF <- NA
+    }
+    study_row <- summary_stats_study(
+      gwas,
+      study_name = paste0("unit-rare-eaf-", gsub("_", "-", eaf)),
+      column_names = column_names,
+      variant_type = variant_types$rare_wgs
+    )
+
+    result <- run_summary_stats(study_row)
+    expect_step_succeeded(result, extracted_output_file(study_row))
+    expect_lt(file.size(extracted_output_file(study_row)), 70)
+    expect_true(any(grepl("no EAF", result$output)), info = eaf)
+  }
+})
+
+test_that("extract summary_stats: a worker upload's rare half is read from rare/study_metadata.json", {
+  local_block()
+  guid <- "unit-worker-rare-guid"
+  worker_dir <- file.path(gwas_upload_dir, "gwas_upload", guid)
+  rare_dir <- file.path(worker_dir, "rare")
+  unlink(worker_dir, recursive = TRUE)
+  dir.create(rare_dir, recursive = TRUE)
+  withr::defer(unlink(worker_dir, recursive = TRUE))
+
+  gwas_file <- file.path(worker_dir, "upload.tsv.gz")
+  vroom::vroom_write(rare_summary_stats_gwas(), gwas_file)
+  jsonlite::write_json(list(
+    guid = guid, study_name = paste0(guid, "-rare"), variant_type = variant_types$rare_wgs,
+    file_location = gwas_file, ancestry = "EUR", sample_size = fixture_sample_size, category = "continuous",
+    file_type = "csv", reference_build = "GRCh38", p_value_threshold = 1.5e-4,
+    column_names = jsonlite::fromJSON(standard_column_names)
+  ), file.path(rare_dir, "study_metadata.json"), auto_unbox = TRUE)
+
+  result <- run_step("extract_regions_from_summary_stats.R", "--worker_guid", guid, "--rare_half")
+  expect_step_succeeded(result, file.path(rare_dir, "extracted_snps.tsv"))
+  rare_extracted_snps <- read_tsv(file.path(rare_dir, "extracted_snps.tsv"))
+  expect_equal(rare_extracted_snps$ld_block, second_block)
+  expect_true(all(grepl(paste0(guid, "/rare/+extracted/"), rare_extracted_snps$file)))
+  expect_false(file.exists(file.path(worker_dir, "extracted_snps.tsv")))
+})
+
 test_that("extract summary_stats: a SNP on the boundary of two LD blocks is extracted into the block it starts", {
   local_block()
   gwas <- summary_stats_gwas()

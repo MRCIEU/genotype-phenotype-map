@@ -8,8 +8,10 @@ source("pipeline_steps/gwas_calculations.R")
 # smr --beqtl-summary /some/besd_file  --extract-probe probe.list  --query 1 --make-besd --out subset_of_besd_file
 # where probe.list has the format:
 
-total_studies_to_process <- 9
-total_studies_processed <- 6
+total_studies_to_process <- 10
+total_studies_processed <- 7
+# test-height-rare (the rare half of test-height) shares test-height's trait
+total_traits_processed <- 6
 ld_blocks <- vroom::vroom("tests/data/ld_blocks.tsv", show_col_types = FALSE)
 ld_info <- construct_ld_block(ld_blocks$ancestry, ld_blocks$chr, ld_blocks$start, ld_blocks$stop)
 coloc_block <- "EUR/1/1170341-1730405"
@@ -106,13 +108,15 @@ test_that("Pipeline execution and file validation", {
     studies <- vroom::vroom(expected_tsv_files$studies_file, show_col_types = FALSE)
     traits <- vroom::vroom(expected_tsv_files$traits_file, show_col_types = FALSE)
 
-    expect_equal(nrow(studies), nrow(traits), info = "Number of studies and traits should be equal")
     expect_true(nrow(studies) > 0, info = "Should have at least one study")
-    expect_true(all(studies$study_name %in% traits$study_name), info = "All studies should be in traits_processed")
+    expect_true(all(studies$trait %in% traits$study_name), info = "All studies' traits should be in traits_processed")
     expect_equal(nrow(studies), total_studies_processed, info = "Should have {total_studies_processed} studies")
-    expect_equal(nrow(traits), total_studies_processed, info = "Should have {total_studies_processed} traits")
+    expect_equal(nrow(traits), total_traits_processed, info = "Should have {total_traits_processed} traits")
+    rare_half <- studies[studies$study_name == "test-height-rare", ]
+    expect_equal(rare_half$trait, "test-height", info = "The rare half should share its GWAS's trait")
+    expect_equal(rare_half$variant_type, variant_types$rare_wgs)
 
-    joined_studies_traits <- dplyr::inner_join(studies, traits, by = "study_name")
+    joined_studies_traits <- dplyr::inner_join(studies, traits, by = c("trait" = "study_name"))
     expect_true(
       nrow(joined_studies_traits) == nrow(studies) && nrow(joined_studies_traits) > 0,
       info = "All studies should have an associated trait"
@@ -390,6 +394,22 @@ test_that("Pipeline execution and file validation", {
     expect_true(
       table_data$count > 0,
       info = glue::glue("Table should not be empty: {coloc_pairs_significant_table$name}")
+    )
+
+    # the rare half of test-height is linked to test-height's trait, and is in a rare result
+    rare_half <- DBI::dbGetQuery(studies_conn, "SELECT studies.id, traits.pipeline_id FROM studies
+      JOIN traits ON studies.trait_id = traits.id WHERE studies.study_name = 'test-height-rare'")
+    expect_equal(rare_half$pipeline_id, "test-height", info = "test-height-rare should have test-height's trait")
+    rare_half_results <- DBI::dbGetQuery(
+      studies_conn,
+      glue::glue("SELECT count(*) AS count FROM rare_results WHERE study_id = {rare_half$id}")
+    )
+    expect_true(rare_half_results$count > 0, info = "test-height-rare should be in a rare result")
+
+    snakemake_log <- readLines(glue::glue("{data_dir}pipeline_metadata/logs/snakemake.log"))
+    expect_true(
+      any(grepl("compiled SNPs are not annotated yet", snakemake_log)),
+      info = "annotate_new_variants.R should have run before create_db"
     )
 
     gwas_upload_conn <- duckdb::dbConnect(duckdb::duckdb(shared_home = TRUE), expected_db_files$gwas_upload_db_file)

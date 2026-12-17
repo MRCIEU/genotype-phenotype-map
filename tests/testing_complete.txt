@@ -1,1 +1,1 @@
-SUCCESS: All tests passed on branch: feature/map-version
+SUCCESS: All tests passed on branch: feature/common-rare-gwas-ingestion

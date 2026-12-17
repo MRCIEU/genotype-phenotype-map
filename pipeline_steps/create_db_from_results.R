@@ -354,19 +354,16 @@ load_data_for_studies_db <- function(studies_db, studies_conn) {
       gene = dplyr::if_else(data_type == data_types$methylation, NA_character_, gene)
     ) |>
     dplyr::rename(variable_type = category) |>
-    dplyr::filter(
-      study_name %in% studies_db$study_extractions$data$study &
-        trait %in% studies_db$study_extractions$data$study
-    ) |>
+    dplyr::filter(study_name %in% studies_db$study_extractions$data$study) |>
     resolve_ids_for_table(studies_db$studies$existing_ids, studies_db$studies$persist_id_from)
 
 
-  # Remove the traits that don't have any study extractions
+  # Keep the traits of the kept studies. A trait's owner ({name} for {name}-rare) needs no extractions of its own
   studies_db$traits$data <- vroom::vroom(
     file.path(args$results_dir, "traits_processed.tsv.gz"),
     show_col_types = F
   ) |>
-    dplyr::filter(study_name %in% studies_db$studies$data$study_name) |>
+    dplyr::filter(study_name %in% studies_db$studies$data$trait) |>
     dplyr::rename(trait_name = trait, pipeline_id = study_name, trait_category = category) |>
     resolve_ids_for_table(studies_db$traits$existing_ids, studies_db$traits$persist_id_from) |>
     dplyr::select(get_table_column_names(studies_db$traits))

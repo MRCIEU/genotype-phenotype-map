@@ -17,9 +17,36 @@ parser <- argparser::add_argument(
   help = "Result file to save",
   type = "character"
 )
+parser <- argparser::add_argument(
+  parser,
+  "--worker_guid",
+  help = "Worker GUID",
+  type = "character",
+  default = NA
+)
+parser <- argparser::add_argument(
+  parser,
+  "--gwas_upload_ids_to_compare",
+  help = "Comma-separated list of GWAS upload GUIDs whose rare halves are included in the comparison",
+  type = "character",
+  default = NA
+)
 args <- argparser::parse_args(parser)
 
 main <- function() {
+  if (!is.na(args$worker_guid)) {
+    update_directories_for_worker(args$worker_guid)
+    gwas_upload_ids_to_compare <- character(0)
+    raw_compare_arg <- args$gwas_upload_ids_to_compare
+    if (!is.na(raw_compare_arg) && nchar(trimws(raw_compare_arg)) > 0) {
+      gwas_upload_ids_to_compare <- strsplit(trimws(raw_compare_arg), "\\s*,\\s*")[[1]]
+      gwas_upload_ids_to_compare <- gwas_upload_ids_to_compare[nchar(gwas_upload_ids_to_compare) > 0]
+    }
+    compare_worker_rare_studies(setdiff(gwas_upload_ids_to_compare, args$worker_guid))
+    vroom::vroom_write(data.frame(), args$completed_output_file)
+    return()
+  }
+
   paths <- ld_block_file_paths(args$ld_block)
   metadata_paths <- pipeline_metadata_file_paths()
   block <- vroom::vroom(metadata_paths$updated_ld_blocks, show_col_types = F) |>
@@ -39,7 +66,7 @@ main <- function() {
   }
 
   already_run <- already_run_comparison(compare_rare_cache_file, standardised_studies)
-  if (already_run) {
+  if (already_run && file.exists(paths$rare_significant_variants)) {
     vroom::vroom_write(data.frame(), args$completed_output_file)
     return()
   }
@@ -69,6 +96,22 @@ main <- function() {
   })
   # Re-assign names
   names(studies_to_compare) <- standardised_studies$unique_study_id
+
+  # The GWAS upload worker compares each upload with these, through the copy synced to the upload server
+  rare_significant_variants <- lapply(seq_along(studies_to_compare), function(i) {
+    return(
+      studies_to_compare[[i]] |>
+        dplyr::filter(P <= lowest_p_value_threshold) |>
+        dplyr::mutate(study = standardised_studies$study[i]) |>
+        dplyr::select(study, unique_study_id, SNP, BP, P, BETA, SE, EAF, GENE)
+    )
+  }) |>
+    dplyr::bind_rows()
+  vroom::vroom_write(rare_significant_variants, paths$rare_significant_variants)
+  if (already_run) {
+    vroom::vroom_write(data.frame(), args$completed_output_file)
+    return()
+  }
 
   message(glue::glue("Comparing {length(studies_to_compare)} rare variants in LD region {paths$ld_block_data}"))
 
@@ -100,6 +143,73 @@ main <- function() {
   vroom::vroom_write(studies_to_cache, compare_rare_cache_file)
   vroom::vroom_write(data.frame(), args$completed_output_file)
   return()
+}
+
+#' Worker mode: compares the upload's significant rare variants with the GP map's rare studies, read from the synced
+#' rare_significant_variants file, and with the rare halves of the uploads it is compared with.
+#' Every group found includes the upload, as only its significant variants are compared.
+compare_worker_rare_studies <- function(gwas_upload_ids_to_compare) {
+  paths <- ld_block_file_paths(args$ld_block)
+  upload_rare <- read_upload_rare_studies(paths$standardised_studies, paste0(args$worker_guid, "-rare"))
+  if (nrow(upload_rare) == 0 || !any(upload_rare$P <= lowest_p_value_threshold)) {
+    message(glue::glue("{args$ld_block}: No significant rare variants in the upload, skipping."))
+    return()
+  }
+
+  gp_map_rare <- data.frame()
+  gp_map_rare_file <- main_pipeline_ld_block_file_paths(args$ld_block)$rare_significant_variants
+  if (file.exists(gp_map_rare_file)) {
+    gp_map_rare <- vroom::vroom(gp_map_rare_file, show_col_types = F, col_types = vroom::cols(GENE = "c")) |>
+      dplyr::mutate(file = NA_character_) |>
+      dplyr::select(SNP, BP, P, GENE, unique_study_id, file)
+  }
+
+  compare_uploads_rare <- lapply(gwas_upload_ids_to_compare, function(compare_guid) {
+    compare_paths <- gwas_upload_ld_block_file_paths(compare_guid, args$ld_block)
+    return(read_upload_rare_studies(compare_paths$standardised_studies, paste0(compare_guid, "-rare")))
+  })
+
+  # compare_by_variant reads unique_study_id per row, so each source can hold many studies
+  studies_to_compare <- c(list(upload_rare, gp_map_rare), compare_uploads_rare)
+  studies_to_compare <- Filter(function(studies) nrow(studies) > 0, studies_to_compare)
+
+  variants <- upload_rare |>
+    dplyr::group_by(SNP) |>
+    dplyr::summarise(min_P = min(P))
+
+  compare_results <- compare_by_variant(
+    studies = studies_to_compare,
+    variants = variants,
+    P_thresh = lowest_p_value_threshold
+  )
+  message(glue::glue("{args$ld_block}: Found {nrow(compare_results)} rare result groups for the upload"))
+  if (nrow(compare_results) > 0) {
+    vroom::vroom_write(compare_results, paths$compare_rare_results)
+  }
+  return()
+}
+
+#' Reads an upload's rare half standardised in this block, as one data frame with a unique_study_id per row
+read_upload_rare_studies <- function(standardised_studies_file, rare_study_name) {
+  if (!file.exists(standardised_studies_file)) {
+    return(data.frame())
+  }
+  standardised_studies <- vroom::vroom(standardised_studies_file, delim = "\t", show_col_types = F) |>
+    dplyr::filter(study == rare_study_name)
+
+  rare_studies <- lapply(seq_len(nrow(standardised_studies)), function(i) {
+    file <- standardised_studies$file[i]
+    study <- vroom::vroom(file, show_col_types = F) |>
+      dplyr::select(dplyr::any_of(c("SNP", "BP", "P", "GENE")))
+    if (!"GENE" %in% names(study)) {
+      study$GENE <- NA
+    }
+    study$GENE <- gsub("'", "", study$GENE)
+    study$unique_study_id <- paste0(rare_study_name, "_", file_prefix(file))
+    study$file <- file
+    return(study)
+  })
+  return(dplyr::bind_rows(rare_studies))
 }
 
 already_run_comparison <- function(compare_rare_cache_file, standardised_studies) {

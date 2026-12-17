@@ -275,8 +275,12 @@ aggregate_data_produced_by_pipeline <- function(
     traits_processed <- data.frame(data_type = c(), study_name = c(), trait = c())
   }
 
-  traits_unprocessed <- studies_processed |>
-    dplyr::filter(!study_name %in% traits_processed$study_name & !trait %in% traits_processed$study_name) |>
+  # A trait row is made only by the study that owns it (study_name == trait), so {name}-rare shares {name}'s
+  # trait. The owner comes from studies_to_process when only another study of its trait has extractions
+  traits_unprocessed <- dplyr::bind_rows(studies_processed, studies_to_process) |>
+    dplyr::filter(study_name == trait & trait %in% studies_processed$trait) |>
+    dplyr::filter(!study_name %in% traits_processed$study_name) |>
+    dplyr::distinct(study_name, .keep_all = TRUE) |>
     dplyr::select(data_type, study_name, trait_name) |>
     dplyr::rename(trait = trait_name)
 

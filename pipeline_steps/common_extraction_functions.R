@@ -249,6 +249,31 @@ change_column_names <- function(gwas, columns = list(), remove_extra_columns = F
   return(gwas)
 }
 
+# Rare variant EAF bounds. Lower bound: 10 expected observations of the minor allele in 431,000 Europeans
+# (approx n UKB)
+rare_eaf_min_threshold <- 0.000012
+rare_eaf_max_threshold <- 0.01
+
+#' filter_rare_variants: keeps autosomal variants whose minor allele frequency is within the rare EAF bounds
+filter_rare_variants <- function(gwas) {
+  study_cols <- colnames(gwas)
+
+  if (!all(c("CHR", "P", "EAF") %in% study_cols)) {
+    stop("Missing CHR, P or EAF column")
+  }
+
+  gwas_filt <- gwas |>
+    dplyr::filter(
+      CHR %in% seq(1, 22),
+      (
+        (EAF <= rare_eaf_max_threshold & EAF >= rare_eaf_min_threshold) |
+          (1 - EAF <= rare_eaf_max_threshold & 1 - EAF >= rare_eaf_min_threshold)
+      )
+    ) |>
+    dplyr::arrange(CHR, BP)
+  return(gwas_filt)
+}
+
 split_into_regions <- function(gwas, ld_blocks, study_metadata, p_value_threshold, extract_all_blocks = FALSE) {
   ld_blocks_prepared <- ld_blocks |>
     dplyr::mutate(

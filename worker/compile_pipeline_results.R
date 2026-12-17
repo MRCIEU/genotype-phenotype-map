@@ -5,6 +5,7 @@
 #' * compiled_study_extractions.tsv
 #' * compiled_coloc_clustered_results.tsv
 #' * compiled_associations.tsv
+#' * compiled_rare_results.tsv (the upload's rare half, {guid}-rare, grouped with rare studies at the same variant)
 #' * gwas_with_lbfs.tsv.gz
 #' * compiled_compare_updates.json (each compared upload's view of this run, so the API can update it too)
 #'
@@ -20,6 +21,7 @@ compile_results <- function(gwas_info) {
   compiled_study_extractions_file <- glue::glue("{extracted_study_dir}/compiled_extracted_studies.tsv")
   compiled_coloc_clustered_results_file <- glue::glue("{extracted_study_dir}/compiled_coloc_clustered_results.tsv")
   compiled_associations_file <- glue::glue("{extracted_study_dir}/compiled_associations.tsv")
+  compiled_rare_results_file <- glue::glue("{extracted_study_dir}/compiled_rare_results.tsv")
   lbfs_concatenated_file <- glue::glue("{extracted_study_dir}/gwas_with_lbfs.tsv.gz")
   compiled_compare_updates_file <- glue::glue("{extracted_study_dir}/compiled_compare_updates.json")
 
@@ -139,6 +141,32 @@ compile_results <- function(gwas_info) {
   })
 
   compare_clustered_snps <- unlist(lapply(compare_views, function(view) view$coloc_clustered_results$snp))
+
+  # One row per study in each rare result group, as compare_rare writes one row per group
+  compare_rare_results_files <- Filter(
+    function(file) file.exists(file),
+    file.path(ld_block_dirs, ld_block_file_basenames()$compare_rare_results)
+  )
+  rare_results <- data.frame()
+  if (length(compare_rare_results_files) > 0) {
+    rare_results <- lapply(compare_rare_results_files, function(file) {
+      return(data.table::fread(file, showProgress = FALSE, colClasses = "character"))
+    }) |>
+      data.table::rbindlist(fill = TRUE) |>
+      dplyr::mutate(rare_result_group_id = seq_len(dplyr::n())) |>
+      tidyr::separate_rows(traits, min_ps, genes, files, sep = ", ") |>
+      dplyr::transmute(
+        rare_result_group_id,
+        unique_study_id = trimws(traits),
+        study = sub("_[^_]+_[^_]+_[^_]+$", "", unique_study_id), # drops the {ancestry}_{chr}_{bp} file prefix
+        snp = trimws(candidate_snp),
+        ld_block,
+        min_p = as.numeric(min_ps),
+        gene = dplyr::na_if(trimws(genes), "NA"),
+        file = dplyr::na_if(trimws(files), "NA")
+      )
+  }
+
   variant_annotations <- data.table::fread(
     file.path(variant_annotation_dir, "vep_annotations_hg38.tsv.gz"),
     select = c("snp", "rsid", "display_snp", "flipped"),
@@ -146,14 +174,48 @@ compile_results <- function(gwas_info) {
     colClasses = list(character = c("snp", "rsid", "display_snp"))
   ) |>
     dplyr::mutate(snp = trimws(snp)) |>
-    dplyr::filter(snp %in% c(all_snps_in_ld_blocks, coloc_clustered_results$snp, compare_clustered_snps))
+    dplyr::filter(
+      snp %in% c(all_snps_in_ld_blocks, coloc_clustered_results$snp, compare_clustered_snps, rare_results$snp)
+    )
+
+  # Rare results at variants without an annotation can't be shown, as in the main pipeline's create_db
+  if (nrow(rare_results) > 0) {
+    rare_results <- dplyr::filter(rare_results, snp %in% variant_annotations$snp)
+  }
+  vroom::vroom_write(
+    dplyr::select(rare_results, dplyr::any_of(c(
+      "rare_result_group_id", "unique_study_id", "study", "snp", "ld_block", "min_p", "gene"
+    ))),
+    compiled_rare_results_file
+  )
 
   if (nrow(study_extractions) > 0) {
     study_extractions <- merge(study_extractions, variant_annotations, by = "snp", all.x = TRUE)
   }
 
   study_extractions <- study_extractions |>
-    dplyr::select(study, unique_study_id, snp, chr, bp, min_p, ld_block, file, file_with_lbfs)
+    dplyr::select(dplyr::any_of(c(
+      "study", "unique_study_id", "snp", "chr", "bp", "min_p", "ld_block", "file", "file_with_lbfs"
+    )))
+
+  upload_rare_study <- paste0(gwas_info$metadata$guid, "-rare")
+  if (nrow(rare_results) > 0) {
+    rare_study_extractions <- rare_results |>
+      dplyr::filter(study == upload_rare_study) |>
+      dplyr::distinct(unique_study_id, .keep_all = TRUE) |>
+      dplyr::transmute(
+        study,
+        unique_study_id,
+        snp,
+        chr = sub(":.*", "", snp),
+        bp = as.numeric(sub(".*:(\\d+)_.*", "\\1", snp)),
+        min_p,
+        ld_block,
+        file,
+        file_with_lbfs = NA_character_
+      )
+    study_extractions <- dplyr::bind_rows(study_extractions, rare_study_extractions)
+  }
   vroom::vroom_write(study_extractions, compiled_study_extractions_file)
 
   vroom::vroom_write(coloc_pairwise_results, compiled_coloc_pairwise_results_file)
@@ -166,6 +228,9 @@ compile_results <- function(gwas_info) {
     all_finemapped_studies,
     variant_annotations
   )
+  rare_associations <- find_associations_for_rare_results(gwas_info, rare_results, compare_guids, variant_annotations)
+  associations <- dplyr::bind_rows(associations, rare_associations) |>
+    dplyr::distinct(study_name, snp, .keep_all = TRUE)
 
   vroom::vroom_write(associations, compiled_associations_file)
 
@@ -177,12 +242,20 @@ compile_results <- function(gwas_info) {
       all_finemapped_studies,
       variant_annotations
     )
+    compare_rare_results <- data.frame()
+    if (nrow(rare_results) > 0) {
+      compare_rare_groups <- rare_results$rare_result_group_id[rare_results$study == paste0(compare_guids[i], "-rare")]
+      compare_rare_results <- rare_results |>
+        dplyr::filter(rare_result_group_id %in% compare_rare_groups) |>
+        dplyr::select(rare_result_group_id, unique_study_id, study, snp, ld_block, min_p, gene)
+    }
     return(list(
       guid = compare_guids[i],
       ld_blocks = I(compare_view$ld_blocks),
       coloc_pairs = compare_view$coloc_pairwise_results,
       coloc_groups = compare_view$coloc_clustered_results,
-      associations = compare_associations
+      associations = compare_associations,
+      rare_results = compare_rare_results
     ))
   })
   jsonlite::write_json(
@@ -198,6 +271,7 @@ compile_results <- function(gwas_info) {
     study_extractions = study_extractions,
     coloc_clustered_results = coloc_clustered_results,
     associations = associations,
+    rare_results = rare_results,
     compare_updates = compare_updates
   ))
 }
@@ -403,6 +477,73 @@ find_associations_for_coloc_clustered_snps <- function(
     nrow(associations),
     "associations for coloc clustered SNPs"
   ))
+  return(as.data.frame(associations))
+}
+
+#' Find associations for rare result variants
+#'
+#' The upload's values come from its rare half's standardised files, and the GP map's from the synced
+#' rare_significant_variants files. Compared uploads' rare halves get no associations here.
+#'
+#' @param gwas_info A list containing the GWAS information.
+#' @param rare_results Rare results, one row per study in each group.
+#' @param compare_guids GUIDs of the uploads this upload is compared with.
+#' @param variant_annotations A data frame containing the SNP annotations.
+#' @return A data frame containing the associations.
+find_associations_for_rare_results <- function(gwas_info, rare_results, compare_guids, variant_annotations) {
+  if (nrow(rare_results) == 0) {
+    return(data.frame())
+  }
+  upload_rare_study <- paste0(gwas_info$metadata$guid, "-rare")
+
+  upload_rows <- dplyr::filter(rare_results, study == upload_rare_study)
+  upload_associations <- lapply(unique(upload_rows$file), function(file) {
+    gwas <- data.table::fread(file, select = c("SNP", "BETA", "SE", "P", "EAF"), showProgress = FALSE)
+    gwas <- gwas[SNP %in% upload_rows$snp[upload_rows$file == file]]
+    gwas[, study := upload_rare_study]
+    return(gwas)
+  })
+
+  gp_map_rows <- dplyr::filter(rare_results, !study %in% c(upload_rare_study, paste0(compare_guids, "-rare")))
+  gp_map_associations <- lapply(unique(gp_map_rows$ld_block), function(ld_block) {
+    rare_significant_variants_file <- main_pipeline_ld_block_file_paths(ld_block)$rare_significant_variants
+    if (!file.exists(rare_significant_variants_file)) {
+      return(NULL)
+    }
+    block_rows <- gp_map_rows[gp_map_rows$ld_block == ld_block, ]
+    gwas <- data.table::fread(
+      rare_significant_variants_file,
+      select = c("study", "SNP", "BETA", "SE", "P", "EAF"),
+      showProgress = FALSE
+    )
+    return(gwas[paste(study, SNP) %in% paste(block_rows$study, block_rows$snp)])
+  })
+
+  associations <- data.table::rbindlist(c(upload_associations, gp_map_associations), use.names = TRUE)
+  if (nrow(associations) == 0) {
+    return(data.frame())
+  }
+
+  # Match the main pipeline (create_db_from_results.R): report effects on the non-reference allele
+  flipped_snps <- variant_annotations |>
+    dplyr::filter(flipped) |>
+    dplyr::pull(snp)
+  associations <- flip_alleles(associations, associations$SNP %in% flipped_snps)
+
+  associations <- unique(associations[, .(
+    snp = SNP,
+    study_name = study,
+    beta = BETA,
+    se = SE,
+    p = P,
+    eaf = EAF,
+    imputed = FALSE
+  )], by = c("study_name", "snp"))
+  associations <- associations[
+    !is.na(beta) & !is.na(se) & !is.na(p) & !is.na(eaf) &
+      is.finite(beta) & is.finite(se) & is.finite(p) & is.finite(eaf)
+  ]
+  flog.info(paste(gwas_info$metadata$guid, "Extracted", nrow(associations), "associations for rare results"))
   return(as.data.frame(associations))
 }
 

@@ -1,5 +1,6 @@
 source("../../../pipeline_steps/constants.R")
 source("../../../pipeline_steps/common_extraction_functions.R")
+source("../../../pipeline_steps/vep_annotation_functions.R")
 
 main <- function() {
   vep_annotations_file <- glue::glue("{variant_annotation_dir}/vep_annotations_hg38.tsv.gz")
@@ -22,35 +23,6 @@ main <- function() {
     dplyr::filter(!Uploaded_variation %in% existing_vep$snp)
   common_vep <- vroom::vroom(glue::glue("{variant_annotation_dir}/vep_variantannotations_hg38_altered.txt")) |>
     dplyr::filter(!Uploaded_variation %in% existing_vep$snp)
-
-  extract_columns <- function(vep) {
-    return(vep |>
-      tidyr::separate(col = "Uploaded_variation", into = c("CHR", "BP", "EA", "OA"), sep = "[:_]", remove = F) |>
-      dplyr::mutate(CHR = as.numeric(CHR)) |>
-      dplyr::filter(!is.na(CHR) & CHR != 23) |>
-      dplyr::mutate(
-        impact = stringr::str_extract(Extra, "(?<=IMPACT=)[^;]+"),
-        symbol = stringr::str_extract(Extra, "(?<=SYMBOL=)[^;]+"),
-        biotype = stringr::str_extract(Extra, "(?<=BIOTYPE=)[^;]+"),
-        strand = stringr::str_extract(Extra, "(?<=STRAND=)[^;]+"),
-        canonical = stringr::str_extract(Extra, "(?<=CANONICAL=)[^;]+"),
-        ref_allele = stringr::str_extract(Extra, "(?<=REF_ALLELE=)[^;]+"),
-        all_af = stringr::str_extract(Extra, "(?<=AF=)[^;]+"),
-        eur_af = stringr::str_extract(Extra, "(?<=EUR_AF=)[^;]+"),
-        eas_af = stringr::str_extract(Extra, "(?<=EAS_AF=)[^;]+"),
-        amr_af = stringr::str_extract(Extra, "(?<=AMR_AF=)[^;]+"),
-        afr_af = stringr::str_extract(Extra, "(?<=AFR_AF=)[^;]+"),
-        sas_af = stringr::str_extract(Extra, "(?<=SAS_AF=)[^;]+"),
-        flipped = EA == ref_allele,
-        EA_new = ifelse(flipped, OA, EA),
-        OA_new = ifelse(flipped, EA, OA),
-      ) |>
-      dplyr::rename(rsid = Existing_variation, snp = Uploaded_variation) |>
-      dplyr::mutate(display_snp = paste0(CHR, ":", BP, " ", OA_new, "/", EA_new)) |>
-      dplyr::select(-Location, -Allele, -Feature, -Extra, -EA, -OA) |>
-      dplyr::rename(EA = EA_new, OA = OA_new) |>
-      dplyr::rename_with(tolower))
-  }
 
   all_new_vep <- rbind(common_vep, genebass_vep, backman_vep, azphewas_vep)
 

@@ -223,6 +223,8 @@ process_message <- function(original_gwas_info, original_payload = NULL) {
       }
       gwas <- verification_result$gwas
       gwas_original_columns <- verification_result$gwas_original_columns
+      # An upload with EAF is also processed as its rare half, {guid}-rare
+      include_rare <- "EAF" %in% colnames(gwas) && !all(is.na(gwas$EAF))
       if (!is.null(verification_result$n_removed) && verification_result$n_removed > 0) {
         flog.info(paste(
           gwas_info$metadata$guid,
@@ -243,7 +245,6 @@ process_message <- function(original_gwas_info, original_payload = NULL) {
       if (write_path != gwas_info$metadata$file_location) {
         gwas_info$metadata$file_location <- write_path
         gwas_info$file_location <- write_path
-        create_study_metadata_files(gwas_info)
         flog.info(paste(
           gwas_info$metadata$guid,
           "Wrote summary stats for extraction (original column names; .zip unpacked to TSV):",
@@ -257,15 +258,30 @@ process_message <- function(original_gwas_info, original_payload = NULL) {
         ))
       }
 
+      create_study_metadata_files(gwas_info, include_rare)
+
       flog.info(paste(gwas_info$metadata$guid, "Extracting regions"))
       extract_regions <- glue::glue(
         "Rscript extract_regions_from_summary_stats.R",
         " --worker_guid {gwas_info$metadata$guid} 2>&1"
       )
       output <- system(extract_regions, wait = T, intern = T)
-      check_pipeline_step_complete(glue::glue("{extracted_study_dir}/extracted_snps.tsv"), "extracted_snps.tsv", output)
+      extracted_snps_files <- glue::glue("{extracted_study_dir}/extracted_snps.tsv")
+      check_pipeline_step_complete(extracted_snps_files, "extracted_snps.tsv", output)
 
-      if (file.info(glue::glue("{extracted_study_dir}/extracted_snps.tsv"))$size == 0) {
+      if (include_rare) {
+        flog.info(paste(gwas_info$metadata$guid, "Extracting rare regions"))
+        extract_rare_regions <- glue::glue(
+          "Rscript extract_regions_from_summary_stats.R",
+          " --worker_guid {gwas_info$metadata$guid} --rare_half 2>&1"
+        )
+        output <- system(extract_rare_regions, wait = T, intern = T)
+        rare_extracted_snps_file <- glue::glue("{extracted_study_dir}rare/extracted_snps.tsv")
+        check_pipeline_step_complete(rare_extracted_snps_file, "rare/extracted_snps.tsv", output)
+        extracted_snps_files <- c(extracted_snps_files, rare_extracted_snps_file)
+      }
+
+      if (all(file.info(extracted_snps_files)$size == 0)) {
         flog.error(paste(gwas_info$metadata$guid, "No regions extracted"))
         stop(paste(
           "Caught error: No regions extracted from GWAS,",
@@ -469,7 +485,7 @@ verify_gwas_data <- function(gwas_info, gwas) {
   ))
 }
 
-create_study_metadata_files <- function(gwas_info) {
+create_study_metadata_files <- function(gwas_info, include_rare = FALSE) {
   file.create(glue::glue("{extracted_study_dir}/study_metadata.json"))
   jsonlite::write_json(gwas_info$metadata,
     glue::glue("{extracted_study_dir}/study_metadata.json"),
@@ -503,6 +519,27 @@ create_study_metadata_files <- function(gwas_info) {
     tissue = NA,
     coverage = coverage_types$dense
   )
+
+  if (include_rare) {
+    rare_study_dir <- glue::glue("{extracted_study_dir}rare/")
+    dir.create(rare_study_dir, recursive = TRUE, showWarnings = FALSE)
+    rare_metadata <- gwas_info$metadata
+    rare_metadata$study_name <- paste0(gwas_info$metadata$guid, "-rare")
+    rare_metadata$variant_type <- variant_types$rare_wgs
+    jsonlite::write_json(rare_metadata,
+      glue::glue("{rare_study_dir}study_metadata.json"),
+      auto_unbox = TRUE,
+      pretty = TRUE
+    )
+
+    rare_study_to_process <- study_to_process |>
+      dplyr::mutate(
+        study_name = rare_metadata$study_name,
+        extracted_location = rare_study_dir,
+        variant_type = variant_types$rare_wgs
+      )
+    study_to_process <- dplyr::bind_rows(study_to_process, rare_study_to_process)
+  }
   studies_to_process_file <- pipeline_metadata_file_paths()$studies_to_process
   vroom::vroom_write(study_to_process, studies_to_process_file)
   return()
@@ -560,7 +597,8 @@ process_single_block <- function(block, gwas_info) {
         imputed = paths$imputation_complete,
         finemapped = paths$finemapping_complete,
         coloc = paths$coloc_complete,
-        clustering = paths$clustering_complete
+        clustering = paths$clustering_complete,
+        compare_rare = paths$compare_rare_complete
       )
 
       flog.info(paste(gwas_info$metadata$guid, "Standardising regions for block:", block))
@@ -573,6 +611,29 @@ process_single_block <- function(block, gwas_info) {
       output <- system(standardise_regions, wait = T, intern = T)
       check_pipeline_step_complete(output_files$standardised, block, output)
       gc()
+
+      gwas_upload_ids_to_compare <- gwas_info$metadata$compare_with_upload_guids
+      if (is.null(gwas_upload_ids_to_compare)) gwas_upload_ids_to_compare <- character(0)
+      gwas_upload_ids_to_compare <- as.character(unlist(gwas_upload_ids_to_compare))
+
+      if (length(gwas_upload_ids_to_compare) > 0) {
+        compare_val <- paste(gwas_upload_ids_to_compare, collapse = ",")
+        compare_ids_arg <- glue::glue(' --gwas_upload_ids_to_compare {shQuote(compare_val, type = "sh")}')
+      } else {
+        compare_ids_arg <- ""
+      }
+
+      flog.info(paste(gwas_info$metadata$guid, "Comparing rare variants for block:", block))
+      compare_rare_regions <- glue::glue(
+        "Rscript compare_rare_studies_in_ld_block.R",
+        " --ld_block {block} ",
+        " --completed_output_file {output_files$compare_rare}",
+        " --worker_guid {gwas_info$metadata$guid}",
+        "{compare_ids_arg}",
+        " 2>&1"
+      )
+      output <- system(compare_rare_regions, wait = T, intern = T)
+      check_pipeline_step_complete(output_files$compare_rare, block, output)
 
       flog.info(paste(gwas_info$metadata$guid, "Imputing regions for block:", block))
       impute_regions <- glue::glue(
@@ -597,16 +658,6 @@ process_single_block <- function(block, gwas_info) {
       gc()
 
       flog.info(paste(gwas_info$metadata$guid, "Colocalising regions for block:", block))
-      gwas_upload_ids_to_compare <- gwas_info$metadata$compare_with_upload_guids
-      if (is.null(gwas_upload_ids_to_compare)) gwas_upload_ids_to_compare <- character(0)
-      gwas_upload_ids_to_compare <- as.character(unlist(gwas_upload_ids_to_compare))
-
-      if (length(gwas_upload_ids_to_compare) > 0) {
-        compare_val <- paste(gwas_upload_ids_to_compare, collapse = ",")
-        compare_ids_arg <- glue::glue(' --gwas_upload_ids_to_compare {shQuote(compare_val, type = "sh")}')
-      } else {
-        compare_ids_arg <- ""
-      }
       coloc_regions <- glue::glue(
         "Rscript coloc_studies_in_ld_block.R",
         " --ld_block {block} ",

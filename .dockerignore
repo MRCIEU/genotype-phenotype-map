@@ -19,7 +19,7 @@ scripts/analysis/
 scripts/data_extraction/
 
 # Build artifacts
-.snakemake
+**/.snakemake
 scratch
 *.log
 *.html

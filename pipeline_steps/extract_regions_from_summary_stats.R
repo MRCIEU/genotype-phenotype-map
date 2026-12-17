@@ -23,6 +23,12 @@ parser <- argparser::add_argument(
   type = "character",
   default = NA
 )
+parser <- argparser::add_argument(
+  parser,
+  "--rare_half",
+  help = "Worker only: extract the upload's rare half, described by rare/study_metadata.json",
+  flag = TRUE
+)
 
 args <- argparser::parse_args(parser)
 is_worker <- !is.na(args$worker_guid)
@@ -30,6 +36,9 @@ is_worker <- !is.na(args$worker_guid)
 main <- function() {
   if (is_worker) {
     update_directories_for_worker(args$worker_guid)
+    if (args$rare_half) {
+      extracted_study_dir <<- glue::glue("{extracted_study_dir}rare/")
+    }
     study_metadata <- jsonlite::fromJSON(glue::glue("{extracted_study_dir}/study_metadata.json"))
     if (is.null(study_metadata$study_name) || is.na(study_metadata$study_name)) {
       study_metadata$study_name <- ifelse(
@@ -139,6 +148,25 @@ extract_summary_stats_regions <- function(
     }
     time_taken <- diff_time_taken(start_time)
     message(glue::glue("Time taken to convert reference build: {time_taken}"))
+
+    # The rare half of a GWAS ({name}-rare) keeps only its rare variants, and has no SVGs or full extractions
+    is_rare_study <- !is.null(study_metadata$variant_type) && !is.na(study_metadata$variant_type) &&
+      study_metadata$variant_type != variant_types$common
+    if (is_rare_study) {
+      if (!"EAF" %in% colnames(gwas) || all(is.na(gwas$EAF))) {
+        message(glue::glue("{study_metadata$study_name}: no EAF, so no rare variants can be extracted"))
+        vroom::vroom_write(data.frame(), extracted_output_file)
+        return(invisible(NULL))
+      }
+      gwas <- filter_rare_variants(gwas)
+      if (nrow(gwas) == 0) {
+        message(glue::glue("{study_metadata$study_name}: no rare variants to extract"))
+        vroom::vroom_write(data.frame(), extracted_output_file)
+        return(invisible(NULL))
+      }
+      create_full_svgs <- FALSE
+      extract_all_blocks <- FALSE
+    }
 
     if (create_full_svgs) {
       source("svg_helpers.R")

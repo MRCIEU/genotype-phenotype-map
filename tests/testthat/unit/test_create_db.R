@@ -438,6 +438,46 @@ test_that("create_db: rows that cannot be linked are dropped and logged", {
   expect_true(file.exists(file.path(scenario_dir, "missing_study_extractions_in_rare_results.tsv")))
 })
 
+test_that("create_db: a rare study is kept under its owner's trait, even when the owner has no extractions", {
+  # ukb-wes-bm-00000040 becomes test-height-rare, the rare half of test-height (which has no extractions)
+  rename_rare_study <- function(ids) {
+    return(sub("^ukb-wes-bm-00000040", "test-height-rare", ids))
+  }
+  edits <- list(
+    studies_processed = function(results) {
+      rare <- results$study_name == "ukb-wes-bm-00000040"
+      results$study_name[rare] <- "test-height-rare"
+      results$trait[rare] <- "test-height"
+      results$variant_type[rare] <- variant_types$rare_wgs
+      return(results)
+    },
+    study_extractions = function(results) {
+      results$study <- rename_rare_study(results$study)
+      results$unique_study_id <- rename_rare_study(results$unique_study_id)
+      return(results)
+    },
+    rare_results = function(results) {
+      results$traits <- gsub("ukb-wes-bm-00000040", "test-height-rare", results$traits)
+      return(results)
+    }
+  )
+  scenario_dir <- prepare_results("rare_half", edits)
+  result <- run_create_db(scenario_dir)
+  expect_step_succeeded(result, file.path(scenario_dir, "create_dbs_done"))
+  studies_db_file <- db_path(scenario_dir, "studies")
+
+  studies <- db_query(studies_db_file, "SELECT studies.study_name, traits.pipeline_id FROM studies
+    JOIN traits ON studies.trait_id = traits.id")
+  expect_equal(studies$pipeline_id[studies$study_name == "test-height-rare"], "test-height")
+  expect_false("test-height" %in% studies$study_name)
+
+  # no orphan traits: the renamed study's old trait has no study left, so it is dropped
+  traits <- db_query(studies_db_file, "SELECT * FROM traits")
+  expect_false("ukb-wes-bm-00000040" %in% traits$pipeline_id)
+  expect_setequal(traits$pipeline_id, unique(studies$pipeline_id))
+  expect_equal(db_query(studies_db_file, "SELECT count(*) AS n FROM rare_results")$n, 2)
+})
+
 test_that("create_db: genes are resolved by ensg first, then by name or unambiguous alias", {
   tnfrsf4 <- "ENSG00000186827"
   tnfrsf18 <- "ENSG00000186891"

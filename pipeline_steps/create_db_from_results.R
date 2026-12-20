@@ -230,7 +230,7 @@ resolve_ids_for_table <- function(table, existing_ids = NULL, join_by) {
   return(table)
 }
 
-#' Load study_sources rows from summary_stats metadata.csv files.
+#' Load study_sources rows from summary_stats and ogquery metadata.csv files.
 #' Keeps per-file citations out of studies_processed; only used when building the DB.
 load_summary_stats_study_sources <- function() {
   study_list_file <- if (!is.na(TEST_RUN)) {
@@ -243,7 +243,10 @@ load_summary_stats_study_sources <- function() {
   }
 
   study_list <- vroom::vroom(study_list_file, show_col_types = F)
-  summary_stats_entries <- dplyr::filter(study_list, data_format == data_formats$summary_stats)
+  summary_stats_entries <- dplyr::filter(
+    study_list,
+    data_format %in% c(data_formats$summary_stats, data_formats$ogquery)
+  )
   if (nrow(summary_stats_entries) == 0) {
     return(data.frame(source = character(), name = character(), url = character(), doi = character()))
   }
@@ -282,7 +285,7 @@ load_summary_stats_study_sources <- function() {
 
 load_data_for_studies_db <- function(studies_db, studies_conn) {
   static_sources <- vroom::vroom(file.path("data/study_sources.csv"), show_col_types = F)
-  # study_list.csv names every summary_stats metadata.csv, so only add the sources of studies in this release
+  # study_list.csv names every metadata.csv, so only add the sources of studies in this release
   released_sources <- vroom::vroom(
     file.path(args$results_dir, "studies_processed.tsv.gz"),
     show_col_types = F,

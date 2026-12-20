@@ -48,6 +48,7 @@ main <- function() {
   besd_entries <- dplyr::filter(study_list_to_process, data_format == data_formats$besd)
   tsv_entries <- dplyr::filter(study_list_to_process, data_format == data_formats$tsv)
   summary_stats_entries <- dplyr::filter(study_list_to_process, data_format == data_formats$summary_stats)
+  ogquery_entries <- dplyr::filter(study_list_to_process, data_format == data_formats$ogquery)
 
   if (nrow(study_list_to_process) == 0) {
     message("Found 0 new studies to process")
@@ -59,13 +60,15 @@ main <- function() {
   besd_studies_to_process <- calculate_besd_studies_to_process(besd_entries)
   tsv_studies_to_process <- calculate_tsv_studies_to_process(tsv_entries)
   summary_stats_studies_to_process <- calculate_summary_stats_studies_to_process(summary_stats_entries)
+  ogquery_studies_to_process <- calculate_ogquery_studies_to_process(ogquery_entries)
 
   # Filter out studies that have already been processed or are to be ignored
   studies_to_process <- dplyr::bind_rows(
     opengwas_studies_to_process,
     besd_studies_to_process,
     tsv_studies_to_process,
-    summary_stats_studies_to_process
+    summary_stats_studies_to_process,
+    ogquery_studies_to_process
   )
 
   if (nrow(studies_to_process) == 0 || !"study_name" %in% colnames(studies_to_process)) {
@@ -99,8 +102,9 @@ write_studies_to_process <- function(studies_to_process) {
 validate_study_list <- function(study_list) {
   study_sources <- vroom::vroom("data/study_sources.csv", show_col_types = F)
 
-  # summary_stats sources come from their metadata.csv, not study_sources.csv
-  static_source_rows <- dplyr::filter(study_list, data_format != data_formats$summary_stats)
+  # summary_stats and ogquery sources come from their metadata.csv, not study_sources.csv
+  metadata_csv_formats <- c(data_formats$summary_stats, data_formats$ogquery)
+  static_source_rows <- dplyr::filter(study_list, !data_format %in% metadata_csv_formats)
   if (!all(static_source_rows$source %in% study_sources$source)) {
     stop("Error: study_list and study_sources are not compatible")
   }
@@ -119,9 +123,9 @@ validate_study_list <- function(study_list) {
   if (!all(study_list$metadata_type %in% metadata_types)) {
     stop("Error: some metadata_type values in study_list are not valid")
   }
-  summary_stats_rows <- dplyr::filter(study_list, data_format == data_formats$summary_stats)
-  if (nrow(summary_stats_rows) > 0 && !all(summary_stats_rows$metadata_type == metadata_types$csv)) {
-    stop("Error: summary_stats data_format requires metadata_type=csv")
+  metadata_csv_rows <- dplyr::filter(study_list, data_format %in% metadata_csv_formats)
+  if (nrow(metadata_csv_rows) > 0 && !all(metadata_csv_rows$metadata_type == metadata_types$csv)) {
+    stop("Error: summary_stats and ogquery data_formats require metadata_type=csv")
   }
   if (!"processing_complete" %in% colnames(study_list)) {
     stop("Error: study_list must include a processing_complete column")
@@ -142,8 +146,8 @@ validate_study_list <- function(study_list) {
   if (!all(is.na(study_list$rare_variant_type) | study_list$rare_variant_type %in% rare_variant_types)) {
     stop("Error: rare_variant_type must be empty or one of: ", paste(rare_variant_types, collapse = ", "))
   }
-  if (any(!is.na(study_list$rare_variant_type) & study_list$data_format != data_formats$summary_stats)) {
-    stop("Error: rare_variant_type can only be set on summary_stats study_list rows")
+  if (any(!is.na(study_list$rare_variant_type) & !study_list$data_format %in% metadata_csv_formats)) {
+    stop("Error: rare_variant_type can only be set on summary_stats or ogquery study_list rows")
   }
 }
 
@@ -507,18 +511,139 @@ calculate_summary_stats_studies_to_process <- function(entries) {
       column_names = column_names_json
     )
 
-    # A GWAS with rare variants is also processed as {name}-rare, which shares {name}'s trait
-    if (is.na(entry[["rare_variant_type"]])) {
-      return(summary_stats_studies)
+    return(add_rare_halves(summary_stats_studies, entry))
+  }) |>
+    dplyr::bind_rows()
+
+  return(expanded_studies)
+}
+
+#' add_rare_halves
+#' A GWAS with rare variants (its study_list row sets rare_variant_type) is also processed as {name}-rare, which
+#' shares {name}'s trait
+add_rare_halves <- function(studies, entry) {
+  if (is.na(entry[["rare_variant_type"]])) {
+    return(studies)
+  }
+  rare_studies <- studies |>
+    dplyr::mutate(
+      study_name = paste0(study_name, "-rare"),
+      variant_type = entry[["rare_variant_type"]],
+      extracted_location = paste0(data_dir, "study/", study_name, "/"),
+      extract_all_ld_blocks = FALSE
+    )
+  return(dplyr::bind_rows(studies, rare_studies))
+}
+
+#' calculate_ogquery_studies_to_process
+#' Lists the analyses of OpenGWAS Store Releases described by metadata.csv under data_location. Each row names a
+#' release (release_location) and one of its analyses (analysis_id); extract_regions_from_ogquery.R reads it from
+#' study_location, {release_location}#{analysis_id}.
+calculate_ogquery_studies_to_process <- function(entries) {
+  if (nrow(entries) == 0) {
+    return(data.frame())
+  }
+
+  expanded_studies <- apply(entries, 1, function(entry) {
+    metadata_file <- glue::glue('{entry[["data_location"]]}/metadata.csv')
+    if (!file.exists(metadata_file)) {
+      stop(glue::glue("metadata file is missing: {metadata_file}"))
     }
-    rare_studies <- summary_stats_studies |>
+
+    required_meta_cols <- c(
+      "study_name", "release_location", "analysis_id", "trait", "sample_size", "category",
+      "source", "name", "url", "doi"
+    )
+    ogquery_metadata <- vroom::vroom(metadata_file, show_col_types = F)
+    missing_cols <- setdiff(required_meta_cols, colnames(ogquery_metadata))
+    if (length(missing_cols) > 0) {
+      stop(glue::glue("metadata.csv is missing required columns: {paste(missing_cols, collapse = ', ')}"))
+    }
+
+    ogquery_metadata <- ogquery_metadata |>
+      dplyr::filter(grepl(entry[["id_pattern"]], study_name)) |>
       dplyr::mutate(
-        study_name = paste0(study_name, "-rare"),
-        variant_type = entry[["rare_variant_type"]],
-        extracted_location = paste0(data_dir, "study/", study_name, "/"),
-        extract_all_ld_blocks = FALSE
+        study_name = gsub("_", "-", study_name),
+        source = gsub("_", "-", source),
+        url = ifelse(is.na(url), "", as.character(url)),
+        doi = ifelse(is.na(doi), "", as.character(doi))
       )
-    return(dplyr::bind_rows(summary_stats_studies, rare_studies))
+
+    if (nrow(ogquery_metadata) == 0) {
+      return(data.frame())
+    }
+
+    if (any(is.na(ogquery_metadata$source) | ogquery_metadata$source == "")) {
+      stop(glue::glue("metadata.csv has rows with missing source: {metadata_file}"))
+    }
+    if (any(is.na(ogquery_metadata$name) | ogquery_metadata$name == "")) {
+      stop(glue::glue("metadata.csv has rows with missing source name: {metadata_file}"))
+    }
+
+    ogquery_metadata$release_location <- ifelse(
+      grepl("^/", ogquery_metadata$release_location),
+      ogquery_metadata$release_location,
+      file.path(entry[["data_location"]], ogquery_metadata$release_location)
+    )
+
+    for (release_location in unique(ogquery_metadata$release_location)) {
+      manifest_file <- file.path(release_location, "manifest.json")
+      analyses_file <- file.path(release_location, "analyses.tsv")
+      if (!file.exists(manifest_file) || !file.exists(analyses_file)) {
+        stop(glue::glue("{release_location} is not an OpenGWAS Store Release (needs manifest.json and analyses.tsv)"))
+      }
+
+      manifest <- jsonlite::fromJSON(manifest_file)
+      if (!manifest$format_version %in% ogquery_format_versions) {
+        stop(glue::glue(
+          "{release_location} has format_version {manifest$format_version}, ",
+          "but only {paste(ogquery_format_versions, collapse = ', ')} can be read"
+        ))
+      }
+      release_build <- ifelse(tolower(manifest$reference_assembly) %in% c("grch38", "hg38"), "GRCh38", "GRCh37")
+      if (release_build != entry[["reference_build"]]) {
+        stop(glue::glue(
+          "{release_location} is {manifest$reference_assembly}, ",
+          "but its study_list row says {entry[['reference_build']]}"
+        ))
+      }
+
+      release_analyses <- vroom::vroom(analyses_file, show_col_types = F, col_select = "analysis_id")
+      wanted_analyses <- ogquery_metadata$analysis_id[ogquery_metadata$release_location == release_location]
+      missing_analyses <- setdiff(wanted_analyses, release_analyses$analysis_id)
+      if (length(missing_analyses) > 0) {
+        stop(glue::glue("analyses not in {release_location}: {paste(missing_analyses, collapse = ', ')}"))
+      }
+    }
+
+    ogquery_studies <- data.frame(
+      data_type = entry[["data_type"]],
+      data_format = entry[["data_format"]],
+      source = ogquery_metadata$source,
+      study_name = ogquery_metadata$study_name,
+      trait = ogquery_metadata$study_name,
+      trait_name = ogquery_metadata$trait,
+      ancestry = entry[["ancestry"]],
+      sample_size = ogquery_metadata$sample_size,
+      category = tolower(ogquery_metadata$category),
+      study_location = paste0(ogquery_metadata$release_location, "#", ogquery_metadata$analysis_id),
+      extracted_location = glue::glue("{data_dir}study/{ogquery_metadata$study_name}/"),
+      reference_build = entry[["reference_build"]],
+      p_value_threshold = format(entry[["p_value_threshold"]], scientific = FALSE),
+      variant_type = entry[["variant_type"]],
+      gene = NA,
+      probe = NA,
+      tissue = NA,
+      cell_type = NA,
+      coverage = entry[["coverage"]],
+      heritability = NA,
+      heritability_se = NA,
+      extract_all_ld_blocks = as.logical(entry[["extract_all_ld_blocks"]]),
+      file_type = NA,
+      column_names = NA
+    )
+
+    return(add_rare_halves(ogquery_studies, entry))
   }) |>
     dplyr::bind_rows()
 

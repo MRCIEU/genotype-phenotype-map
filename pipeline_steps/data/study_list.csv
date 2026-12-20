@@ -21,3 +21,6 @@ trans*,splice_variant,interval,besd,interval_sqtl,/local-scratch/data/hg38/inter
 *,protein,decode,besd,none,/local-scratch/data/hg38/decode,EUR,GRCh38,1.5e-4,common,json,dense,TRUE,FALSE,
 Liver-chr*,gene_expression,broadaway,besd,none,/local-scratch/data/hg38/Broadaway-eQTL,EUR,GRCh38,1.5e-4,common,json,dense,FALSE,FALSE,
 ^skin-consortium-*,phenotype,skin_consortium,summary_stats,none,/local-scratch/data/hg38/skin-consortium,EUR,GRCh38,1.5e-4,common,csv,dense,FALSE,FALSE,
+^curated-*,phenotype,manual,summary_stats,none,/local-scratch/data/hg37/curated-gwas-pilot-run,EUR,GRCh37,1.5e-4,common,csv,dense,FALSE,TRUE,rare_wgs
+^curated-*,phenotype,manual,summary_stats,none,/local-scratch/data/hg38/curated-gwas-pilot-run,EUR,GRCh38,1.5e-4,common,csv,dense,FALSE,TRUE,rare_wgs
+^curated-*,phenotype,manual,ogquery,none,/local-scratch/data/hg38/ogs-00011-pilot-run,EUR,GRCh38,1.5e-4,common,csv,dense,FALSE,TRUE,rare_wgs

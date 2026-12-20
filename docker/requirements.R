@@ -17,8 +17,8 @@ remotes::install_version("lintr", version = "3.3.0.1")
 cran_install <- c(
   # pipeline_steps, worker and tests
   "argparser", "coloc", "data.table", "DBI", "digest", "dplyr", "duckdb", "fs", "futile.logger", "ggplot2", "glmnet",
-  "glue", "hms", "httr", "igraph", "jsonlite", "knitr", "redux", "rlang", "rmarkdown", "scales", "stringr", "styler",
-  "susieR", "svglite", "testthat", "tibble", "tidyr", "vroom", "withr", "zip",
+  "glue", "hms", "httr", "igraph", "jsonlite", "knitr", "redux", "Rfast", "rlang", "rmarkdown", "scales", "stringr",
+  "styler", "susieR", "svglite", "testthat", "tibble", "tidyr", "vroom", "withr", "zip",
   # scripts
   "forcats", "furrr", "future", "purrr", "qqman", "R.utils", "readr", "validate",
   # scripts/analysis

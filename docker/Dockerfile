@@ -18,7 +18,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
       r-base-core=${R_VERSION} r-base-dev=${R_VERSION} r-recommended=${R_VERSION} \
-      build-essential gfortran git wget ca-certificates unzip gnupg \
+      build-essential cmake gfortran git wget ca-certificates unzip gnupg \
       zlib1g-dev libbz2-dev liblzma-dev libcurl4-openssl-dev libssl-dev libxml2-dev libhiredis-dev libgmp-dev \
       libmpfr-dev libglpk-dev libpng-dev libjpeg-dev libtiff-dev libfontconfig1-dev libfreetype6-dev \
       libharfbuzz-dev libfribidi-dev libicu-dev libuv1-dev \
@@ -81,9 +81,11 @@ RUN wget -qO- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PR
 
 # The Debian packages that provide the shared libraries everything above links to, for the final stage
 # (Debian 12 has merged /usr, and dpkg knows each library by either its /lib or its /usr/lib path, so try both).
-# A library ldd can't find would be missing from the final image too, so stop the build
+# A library ldd can't find would be missing from the final image too, so stop the build. RcppParallel's bundled TBB
+# libraries link each other with no rpath (RcppParallel loads them itself), so ldd is given their folder.
 RUN missing=$(find /usr/local/lib/R/site-library /opt/bcftools /opt/bin -type f \( -name "*.so" -o -perm -u+x \) \
-      -exec ldd {} + 2>/dev/null | grep "not found" | sort -u) && \
+      -exec env LD_LIBRARY_PATH=/usr/local/lib/R/site-library/RcppParallel/lib ldd {} + 2>/dev/null | \
+      grep "not found" | sort -u) && \
     if [ -n "${missing}" ]; then echo "Missing shared libraries: ${missing}" && exit 1; fi && \
     find /usr/local/lib/R/site-library /opt/bcftools /opt/bin -type f \( -name "*.so" -o -perm -u+x \) \
       -exec ldd {} + 2>/dev/null | awk '/=> \// {print $3}' | xargs -r realpath | sort -u | \

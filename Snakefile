@@ -141,6 +141,10 @@ rule extract_regions_from_studies:
             command = 'Rscript extract_regions_from_summary_stats.R \
                 --extracted_study_location {study.extracted_location} \
                 --extracted_output_file {output}'.format(study=study, output=output)
+        elif study.data_format == 'ogquery':
+            command = 'Rscript extract_regions_from_ogquery.R \
+                --extracted_study_location {study.extracted_location} \
+                --extracted_output_file {output}'.format(study=study, output=output)
         else:
             raise ValueError('Cant ingest unknown data format: {}'.format(study.data_format))
 
@@ -244,23 +248,6 @@ rule coloc_rule:
                 --completed_output_file {output} \
                 {block_list_arg}".format(ld_block=ld_block, output=output, block_list_arg=block_list_arg)
         subprocess.run(command, shell=True)
-
-# rule calculate_global_bfdr:
-#     name: 'calculate_global_bfdr'
-#     input: expand(coloc_pattern, ld_block=ld_blocks)
-#     output:
-#         global_bfdr_tsv=global_bfdr_file,
-#         global_bfdr_complete=temporary(global_bfdr_complete_file)
-#     threads: 1
-#     params:
-#         block_list_arg=block_list_arg,
-#     shell:
-#         """
-#         Rscript calculate_global_bfdr.R \
-#             --output_file {output.global_bfdr_tsv} \
-#             --completed_output_file {output.global_bfdr_complete} \
-#             {params.block_list_arg}
-#         """
 
 rule clustering_rule:
     name: 'cluster_per_ld_block'

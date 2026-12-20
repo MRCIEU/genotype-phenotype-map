@@ -419,6 +419,99 @@ test_that("extract summary_stats: an unsupported reference build gives a clear e
   expect_step_failed(result, extracted_output_file(study_row), "liftOver combination of GRCh36 GRCh38 not recocognised")
 })
 
+# ogquery ----------------------------------------------------------------------------------------------------------
+
+# A copy of ogquery's own hybrid_observed test release (format 0.3.0): 400 synthetic variants per analysis on
+# chr1:1,000-499,000, see tests/data/ogquery/README.md
+ogquery_test_release <- file.path(repo_root, "tests/data/ogquery/hybrid_observed")
+ogs_00011_release <- "/local-scratch/data/opengwas/opengwasdb/stores/ogs-00011/store.opengwasdb"
+
+ogquery_study <- function(analysis_id = "trait_a", study_name = "unit-ogquery", release = ogquery_test_release, ...) {
+  return(studies_to_process_row(study_name, data_formats$ogquery, paste0(release, "#", analysis_id), ...))
+}
+
+run_ogquery <- function(study_row, ...) {
+  write_studies_to_process(study_row)
+  return(run_extraction("extract_regions_from_ogquery.R", study_row, ...))
+}
+
+read_ogquery_analysis <- function(release, analysis_id) {
+  out_file <- file.path(input_dir(), paste0(analysis_id, ".tsv.gz"))
+  output <- withr::with_dir(pipeline_steps_dir, suppressWarnings(system2(
+    ogquery_python,
+    c("read_ogquery_analysis.py", "--release", release, "--analysis", analysis_id, "--out", out_file),
+    stdout = TRUE,
+    stderr = TRUE
+  )))
+  status <- attr(output, "status")
+  return(list(status = ifelse(is.null(status), 0, status), output = output, file = out_file))
+}
+
+test_that("extract ogquery: an analysis is read from the release, extracted like summary_stats, then removed", {
+  local_block()
+  study_row <- ogquery_study()
+
+  result <- run_ogquery(study_row)
+  expect_step_succeeded(result, extracted_output_file(study_row))
+
+  extracted_snps <- read_extracted_snps(study_row)
+  expect_equal(extracted_snps$ld_block, fixture_block)
+  expect_true(extracted_snps$passes_p_value_threshold)
+  expect_equal(extracted_snps$log_p, -log10(1.24419e-15), tolerance = 1e-4)
+  expect_extractions_inside_blocks(extracted_snps)
+  expect_equal(nrow(read_tsv(extracted_snps$file)), 384)
+  expect_true(file.exists(file.path(study_row$extracted_location, "svgs/full.zip")))
+  expect_false(file.exists(file.path(study_row$extracted_location, "gwas/ogquery_analysis.tsv")))
+})
+
+test_that("extract ogquery: the rare half of an analysis without rare variants is an empty extraction", {
+  local_block()
+  study_row <- ogquery_study(study_name = "unit-ogquery-rare", variant_type = variant_types$rare_wgs)
+
+  result <- run_ogquery(study_row)
+  expect_step_succeeded(result, extracted_output_file(study_row))
+  expect_equal(nrow(read_extracted_snps(study_row)), 0)
+  expect_false(file.exists(file.path(study_row$extracted_location, "svgs/full.zip")))
+})
+
+test_that("extract ogquery: an analysis that is not in the release fails with a clear error", {
+  local_block()
+  study_row <- ogquery_study(analysis_id = "not_an_analysis")
+
+  result <- run_ogquery(study_row)
+  expect_step_failed(result, extracted_output_file(study_row), "not_an_analysis is not in")
+})
+
+test_that("read_ogquery_analysis.py: writes the observed associations with standard columns (format 0.3.0)", {
+  local_block()
+  result <- read_ogquery_analysis(ogquery_test_release, "trait_a")
+  expect_equal(result$status, 0, info = paste(result$output, collapse = "\n"))
+
+  gwas <- read_tsv(result$file, col_types = vroom::cols(CHR = "c"))
+  expect_equal(colnames(gwas), c("CHR", "BP", "EA", "OA", "BETA", "SE", "P", "EAF"))
+  expect_equal(nrow(gwas), 400)
+  expect_equal(gwas$BP[1:2], c(1000, 2000))
+  expect_equal(gwas$EA[1], "A")
+  expect_equal(gwas$OA[1], "G")
+  expect_equal(gwas$P, 2 * pnorm(-abs(gwas$BETA / gwas$SE)), tolerance = 1e-3)
+})
+
+test_that("read_ogquery_analysis.py: reads a format 0.4.0 release (ogs-00011), with ALT as the effect allele", {
+  skip_if_not(dir.exists(ogs_00011_release), "the ogs-00011 Store Release is not on this machine")
+  local_block()
+  # Metabolic syndrome (Park 2024), 2.26M variants: about a minute to read
+  result <- read_ogquery_analysis(ogs_00011_release, "GCST90444487")
+  expect_equal(result$status, 0, info = paste(result$output, collapse = "\n"))
+
+  gwas <- read_tsv(result$file, col_types = vroom::cols(CHR = "c"))
+  # ogs-00011 has no per association sample size, so there is no N column and GP map uses the study's sample_size
+  expect_equal(colnames(gwas), c("CHR", "BP", "EA", "OA", "BETA", "SE", "P", "EAF"))
+  expect_equal(nrow(gwas), 2261299)
+  expect_true(all(gwas$CHR %in% c(1:22, "X")))
+  expect_true(all(gwas$EAF > 0 & gwas$EAF < 1, na.rm = TRUE))
+  expect_equal(gwas$P, pmax(2 * pnorm(-abs(gwas$BETA / gwas$SE)), 1e-300), tolerance = 1e-2)
+})
+
 # organise ---------------------------------------------------------------------------------------------------------
 
 test_that("organise: extractions are merged into each LD block's extracted_studies.tsv", {

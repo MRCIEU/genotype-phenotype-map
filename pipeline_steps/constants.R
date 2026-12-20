@@ -23,16 +23,6 @@ minimum_extraction_size_for_sparse_coverage <- 4
 
 posterior_prob_h4_threshold <- 0.8
 posterior_prob_threshold_minimum <- 0.5
-target_global_bfdr <- 0.05
-
-global_bfdr_file_path <- function(block_list_path = NA) {
-  block_list_name <- get_block_list_name(block_list_path)
-  if (!is.null(block_list_name)) {
-    return(glue::glue("{data_dir}pipeline_metadata/global_bfdr_{block_list_name}.tsv"))
-  }
-  return(glue::glue("{data_dir}pipeline_metadata/global_bfdr.tsv"))
-}
-
 
 gpm_website_data <- list(
   url = "https://gpmap.opengwas.io",
@@ -157,7 +147,9 @@ cell_types <- c(
   "Treg Naive"
 )
 study_categories <- list(continuous = "continuous", categorical = "categorical")
-data_formats <- list(opengwas = "opengwas", besd = "besd", tsv = "tsv", summary_stats = "summary_stats")
+data_formats <- list(
+  opengwas = "opengwas", besd = "besd", tsv = "tsv", summary_stats = "summary_stats", ogquery = "ogquery"
+)
 cis_trans <- list(cis_only = "cis", trans_only = "trans", cis_trans = "cis_trans")
 variant_types <- list(common = "common", rare_exome = "rare_exome", rare_wgs = "rare_wgs")
 ancestry_map <- list(EUR = "European", EAS = "East Asian", AFR = "African", SAS = "South Asian")
@@ -172,6 +164,10 @@ available_liftover_conversions <- list(
 extraction_file_types <- list(vcf = "vcf", csv = "csv")
 coverage_types <- list(dense = "dense", sparse = "sparse")
 metadata_types <- list(json = "json", tsv = "tsv", csv = "csv")
+
+# ogquery reads OpenGWAS Store Releases, in the image's Python venv; these are the store formats it is known to read
+ogquery_python <- "/opt/venv/bin/python"
+ogquery_format_versions <- c("0.3.0", "0.4.0")
 
 # Standardised GWAS column names that can be remapped in summary_stats metadata.csv
 summary_stats_column_map_fields <- c(
@@ -416,11 +412,10 @@ gwas_upload_ld_block_file_paths <- function(guid, ld_block, block_list = NA) {
   ))
 }
 
-pipeline_metadata_file_paths <- function(block_list = NA) {
+pipeline_metadata_file_paths <- function() {
   return(list(
     studies_to_process = glue::glue("{pipeline_metadata_dir}studies_to_process.tsv"),
-    updated_ld_blocks = glue::glue("{pipeline_metadata_dir}updated_ld_blocks_to_colocalise.tsv"),
-    global_bfdr = global_bfdr_file_path(block_list)
+    updated_ld_blocks = glue::glue("{pipeline_metadata_dir}updated_ld_blocks_to_colocalise.tsv")
   ))
 }
 
@@ -511,28 +506,26 @@ replace_except_first_two_dashes <- function(x) {
 }
 
 is_study_blocked <- function(block_list, study_name, cis_trans) {
+  blocked <- rep(FALSE, length(study_name))
   if (is.null(block_list) || nrow(block_list) == 0) {
-    return(rep(FALSE, length(study_name)))
+    return(blocked)
   }
+  cis_trans <- if (is.null(cis_trans)) rep(NA_character_, length(study_name)) else as.character(cis_trans)
 
-  return(vapply(seq_along(study_name), function(i) {
-    s <- study_name[i]
-    c <- cis_trans[i]
-
-    return(any(vapply(seq_len(nrow(block_list)), function(j) {
-      pattern <- block_list[["id_pattern"]][j]
-      pattern_regex <- gsub("\\.", "\\\\.", gsub("\\*", ".*", pattern))
-
-      if (!grepl(pattern_regex, s)) {
-        return(FALSE)
-      }
-      block_cis <- block_list[["cis_trans"]][j]
-      if (is.na(block_cis) || identical(block_cis, "NA") || trimws(as.character(block_cis)) == "") {
-        return(TRUE)
-      }
-      return(identical(as.character(c), as.character(block_cis)))
-    }, logical(1))))
-  }, logical(1)))
+  # one vectorised grepl per block list row over the distinct names: block lists have hundreds of rows and are checked
+  # against millions of coloc pairs that share a few thousand study names
+  unique_names <- unique(study_name)
+  name_index <- match(study_name, unique_names)
+  for (j in seq_len(nrow(block_list))) {
+    pattern_regex <- gsub("\\.", "\\\\.", gsub("\\*", ".*", block_list[["id_pattern"]][j]))
+    matches <- grepl(pattern_regex, unique_names)[name_index]
+    block_cis <- block_list[["cis_trans"]][j]
+    if (!(is.na(block_cis) || identical(block_cis, "NA") || trimws(as.character(block_cis)) == "")) {
+      matches <- matches & !is.na(cis_trans) & cis_trans == as.character(block_cis)
+    }
+    blocked <- blocked | matches
+  }
+  return(blocked)
 }
 
 # default_block_list.csv is used by every main run, so it keeps the unsuffixed file names

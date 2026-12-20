@@ -228,16 +228,27 @@ compare_by_variant <- function(studies, variants, P_thresh) {
   variants_keep <- variants |>
     dplyr::filter(min_P <= P_thresh) |>
     dplyr::pull(SNP)
-  compare_wide <- data.frame()
+  if (length(variants_keep) == 0 || length(studies) == 0) {
+    return(data.frame())
+  }
 
-  for (var in variants_keep) {
-    found_studies <- lapply(studies, function(study) {
-      study <- dplyr::filter(study, SNP == var & P <= P_thresh) |>
-        dplyr::select(unique_study_id, BP, P, GENE, file) |>
-        dplyr::mutate(GENE = as.character(GENE))
-      return(study)
-    }) |>
-      dplyr::bind_rows()
+  # One pass over every study, then split by variant: filtering each study once per variant took hours in blocks
+  # with thousands of rare studies. split() keeps the study order within each variant.
+  significant_rows <- lapply(studies, function(study) {
+    study <- dplyr::filter(study, SNP %in% variants_keep & P <= P_thresh) |>
+      dplyr::select(SNP, unique_study_id, BP, P, GENE, file) |>
+      dplyr::mutate(GENE = as.character(GENE))
+    return(study)
+  }) |>
+    dplyr::bind_rows()
+  rows_by_variant <- split(
+    dplyr::select(significant_rows, -SNP),
+    factor(significant_rows$SNP, levels = unique(variants_keep))
+  )
+
+  compare_wide <- list()
+  for (var in unique(variants_keep)) {
+    found_studies <- rows_by_variant[[var]]
 
     if (nrow(found_studies) <= 1) {
       next
@@ -248,17 +259,20 @@ compare_by_variant <- function(studies, variants, P_thresh) {
     new_bp <- gsub("_", "-", new_bp)
     found_studies$unique_study_id <- sub("(.*)_\\d+", paste0("\\1_", new_bp), found_studies$unique_study_id)
 
-    compare_wide <- rbind(compare_wide, data.frame(
+    compare_wide[[var]] <- data.frame(
       traits = paste(found_studies$unique_study_id, collapse = ", "),
       candidate_snp = var,
       min_ps = paste(found_studies$P, collapse = ", "),
       genes = paste(found_studies$GENE, collapse = ", "),
       ld_block = args$ld_block,
       files = paste(found_studies$file, collapse = ", ")
-    ))
+    )
   }
 
-  return(compare_wide)
+  if (length(compare_wide) == 0) {
+    return(data.frame())
+  }
+  return(do.call(rbind, unname(compare_wide)))
 }
 
 main()

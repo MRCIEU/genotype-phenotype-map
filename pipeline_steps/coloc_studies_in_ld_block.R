@@ -170,7 +170,10 @@ main <- function() {
       )
     finemapped_subset <- resolve_worker_file_paths(finemapped_subset)
   } else {
-    finemapped_subset <- finemapped_studies
+    # only the studies in a new pair are read: a block has thousands of finemapped studies, and loading them all took
+    # minutes for a few hundred new pairs
+    finemapped_subset <- finemapped_studies |>
+      dplyr::filter(unique_study_id %in% study_pairs$unique_study_a | unique_study_id %in% study_pairs$unique_study_b)
   }
 
   studies_to_colocalise <- load_studies_to_colocalise(finemapped_subset)

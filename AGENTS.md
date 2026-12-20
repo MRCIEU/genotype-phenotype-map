@@ -11,7 +11,7 @@ You are an expert, highly autonomous developer. Your goal is to write clean, mai
 
 ## Repo overview
 
-GWAS/QTL summary-statistics pipeline: ingest studies (opengwas/besd/tsv/summary_stats/ogquery) → extract regions → per-LD-block standardisation → imputation → finemapping → coloc → clustering → compile → annotate new variants (VEP) → SQLite DBs → static web files. Snakemake (`Snakefile`) orchestrates R scripts in `pipeline_steps/`. A separate Redis-based worker (`worker/pipeline_worker.R`) processes GWAS uploads and shares the same extraction/standardisation/imputation/finemap code.
+GWAS/QTL summary-statistics pipeline: ingest studies (opengwas/besd/tsv/summary_stats/ogquery) → extract regions → per-LD-block standardisation → imputation → finemapping → coloc → clustering → compile → annotate new variants (VEP) → DuckDBs → static web files. Snakemake (`Snakefile`) orchestrates R scripts in `pipeline_steps/`. A separate Redis-based worker (`worker/pipeline_worker.R`) processes GWAS uploads and shares the same extraction/standardisation/imputation/finemap code.
 
 ## Environment
 
@@ -54,7 +54,8 @@ GWAS/QTL summary-statistics pipeline: ingest studies (opengwas/besd/tsv/summary_
 
 ## Code Style
 
-- **Follow Convension:** Always follow the convension, or library choice of what already exists in the file or repository.  Only use ASCII characters in code
+- **Follow Convension:** Always follow the convension, or library choice of what already exists in the file or repository.  Only use ASCII characters in code.  Use `|>`
+over `%>%`.
 - **Simplicity:** Favor readable, explicit code over clever, condensed one-liners. 
 - Default to using dplyr, and don't use `.data$` syntax if you don't have to
 - Follow `.lintr`: 2-space indent, 120-col line limit, `<-` (and `<<-`) assignment, explicit `return()`. Object-name linting is disabled.

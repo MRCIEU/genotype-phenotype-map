@@ -45,9 +45,7 @@ perform_imputation <- function(file, gwas, pc, thresh = 0.9, eval_frac = 0.5) {
   stopifnot(all(se > 0, na.rm = TRUE))
 
   # Initialise the SE - this doesn't account for var(y) or sample size, but those are constants that can be obtained from regression re-scaling # nolint: line_length_linter.
-  D <- diag(sqrt(2 * af * (1 - af)))
-  Di <- diag(1 / diag(D))
-  sehat <- (diag(Di))
+  sehat <- 1 / sqrt(2 * af * (1 - af))
   se_adj <- adjust(se, sehat, npoly = 1)
   if (any(is.na(se_adj$adj))) {
     warning(glue::glue("{file} could not be adjusted, skipping imputation"))
@@ -237,10 +235,10 @@ eig_imp_lasso <- function(pc, thresh, X) {
     warning("eig_imp_lasso: y is constant or has only one value; skipping glmnet")
     return(NULL)
   }
-  mod <- glmnet::glmnet(x = E1, y = X1, alpha = 0.5, family = "gaussian")
+  # cv.glmnet already fits the full-data model (glmnet.fit) with the same settings
   cv_fit <- glmnet::cv.glmnet(E1, X1, alpha = 0.5, family = "gaussian")
   best_lambda <- cv_fit$lambda.min
-  p <- predict(mod, E, s = best_lambda)
+  p <- predict(cv_fit$glmnet.fit, E, s = best_lambda)
   co <- cor(p, X, use = "pair")
 
   temp <- tibble::tibble(X = p, mask, pos = seq_along(X))

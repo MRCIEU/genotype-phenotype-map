@@ -119,8 +119,13 @@ main <- function() {
   vroom::vroom_write(pipeline_data$study_extractions, args$study_extractions_file)
   vroom::vroom_write(pipeline_data$rare_results, args$rare_results_file)
   vroom::vroom_write(pipeline_data$coloc_clustered_results, args$coloc_clustered_results_file)
-  # vroom_write fails on >2GB chunks ("too large a block specified") at ~1B rows; fwrite handles it
-  data.table::fwrite(pipeline_data$coloc_pairwise_results, args$coloc_pairwise_results_file, sep = "\t", na = "NA")
+  # vroom_write fails on >2GB chunks ("too large a block specified") at ~1B rows; fwrite handles it.
+  # nThread is given as the per LD block reads call setDTthreads(1) for the whole process, and gzipping ~1B rows on
+  # 1 thread takes ~3 hours
+  data.table::fwrite(
+    pipeline_data$coloc_pairwise_results, args$coloc_pairwise_results_file,
+    sep = "\t", na = "NA", nThread = 16
+  )
   return()
 }
 
@@ -182,9 +187,11 @@ aggregate_data_produced_by_pipeline <- function(
   # unfiltered pairwise table exceeds R's ~2.1B row limit. Keep weakly informative
   # pairs only (H3 or H4 above a low floor); full pairs remain in per-block files.
   coloc_pairwise_compile_pp_threshold <- 0.2
+  # one fork per file, as a forked child can't return more than 2GB, and 1 file at a time (~190GB of gz) took ~2 hours
   coloc_pairwise_results <- parallel::mclapply(
     pairwise_coloc_input_files,
-    mc.cores = 1,
+    mc.cores = 8,
+    mc.preschedule = FALSE,
     function(file) {
       data.table::setDTthreads(1)
       pairs <- data.table::fread(file, showProgress = FALSE)

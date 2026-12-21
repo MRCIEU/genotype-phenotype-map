@@ -2,7 +2,13 @@ restart-times: 0
 max-jobs-per-second: 10
 max-status-checks-per-second: 10
 latency-wait: 5
-cores: 200
+# 256 logical CPUs (2 x 64 cores x 2 threads): leaves 32 for other users, snakemake and the gzip/DENTIST bursts
+cores: 224
+# 1007 GB RAM and no swap: snakemake only starts a job while the summed mem_mb of running jobs stays under this. Each
+# rule's mem_mb (Snakefile) is the job's measured peak, which it holds for only part of its run, so actual use is ~60%
+# of this (~550 GB), leaving the rest for coinciding peaks, other users and the page cache
+resources:
+  - mem_mb=900000
 keep-going: True
 keep-incomplete: True
 rerun-incomplete: True

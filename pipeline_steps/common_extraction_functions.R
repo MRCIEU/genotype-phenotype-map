@@ -298,6 +298,7 @@ split_into_regions <- function(gwas, ld_blocks, study_metadata, p_value_threshol
     type = "within",
     nomatch = NULL
   )
+  rm(gwas)
   gwas_with_blocks <- gwas_with_blocks[!is.na(ld_block) & BP < stop]
   gwas_with_blocks[, `:=`(start = NULL, end = NULL)]
   gwas_with_blocks <- tibble::as_tibble(gwas_with_blocks) |>
@@ -305,6 +306,9 @@ split_into_regions <- function(gwas, ld_blocks, study_metadata, p_value_threshol
   gwas_split <- split(gwas_with_blocks, gwas_with_blocks$ld_block)
   # with extract_all_blocks every LD block is extracted, but only if at least one passes the p value threshold
   keep_all_blocks <- extract_all_blocks && any(gwas_with_blocks$P <= p_value_threshold, na.rm = TRUE)
+  # only gwas_split is used from here, so the full table is freed before forking, to keep peak memory down
+  rm(gwas_with_blocks)
+  gc()
 
   extracted_regions <- parallel::mclapply(gwas_split, mc.cores = 10, function(snps_in_block) {
     top_hit <- dplyr::arrange(snps_in_block, P) |>
@@ -444,8 +448,10 @@ extract_summary_stats_regions <- function(
 
     if (create_full_svgs) {
       source("svg_helpers.R")
-      gwas_for_svg <- dplyr::mutate(gwas, LP = -log10(P))
+      # the SVGs only use CHR, BP and LP, so the copies made while plotting a ~100M row GWAS stay small
+      gwas_for_svg <- dplyr::transmute(gwas, CHR, BP, LP = -log10(P))
       create_svgs_from_gwas(study_metadata, gwas_for_svg)
+      rm(gwas_for_svg)
     }
 
     extracted_regions <- split_into_regions(gwas, ld_blocks, study_metadata, p_value_threshold, extract_all_blocks)

@@ -58,7 +58,9 @@ snakemake_log=$DATA_DIR/pipeline_metadata/logs/snakemake.log
 mkdir -p $(dirname $snakemake_log)
 
 export IMAGE=docker://mrcieu/genotype-phenotype-map:1.1.0
-export APPTAINER_VARS="--nv -B /local-scratch -B /projects -B /local-scratch/tmp:/tmp -B /home/$(whoami) -B $(pwd):/home/pipeline --env PIPELINE_VERSION=$PIPELINE_VERSION --env BLOCK_LIST=$BLOCK_LIST --env ALLOW_LIST=$ALLOW_LIST --env VROOM_THREADS=1 --pwd /home/pipeline "
+# The R steps are single threaded (MKL threads made no difference to imputation or susie). Unset, MKL (LD_PRELOADed in
+# the image) uses up to 64 threads per BLAS call, data.table 128 and RcppParallel 256, too many with ~200 jobs running
+export APPTAINER_VARS="--nv -B /local-scratch -B /projects -B /local-scratch/tmp:/tmp -B /home/$(whoami) -B $(pwd):/home/pipeline --env PIPELINE_VERSION=$PIPELINE_VERSION --env BLOCK_LIST=$BLOCK_LIST --env ALLOW_LIST=$ALLOW_LIST --env VROOM_THREADS=1 --env MKL_NUM_THREADS=1 --env OPENBLAS_NUM_THREADS=1 --env R_DATATABLE_NUM_THREADS=4 --env RCPP_PARALLEL_NUM_THREADS=1 --pwd /home/pipeline "
 
 echo "Start time $(date)"
 echo "PIPELINE_VERSION=$PIPELINE_VERSION BLOCK_LIST=${BLOCK_LIST:-<empty>} ALLOW_LIST=${ALLOW_LIST:-<empty>}"

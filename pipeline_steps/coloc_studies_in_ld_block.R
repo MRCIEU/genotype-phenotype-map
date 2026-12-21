@@ -385,7 +385,7 @@ harmonise_gwases <- function(...) {
   if (length(snpids) <= 1) {
     return(list())
   }
-  snpids <- sort(snpids)
+  snpids <- sort(snpids, method = "radix")
 
   gwases <- lapply(gwases, function(gwas) {
     gwas <- gwas[!duplicated(names(gwas))]
@@ -399,7 +399,7 @@ harmonise_gwases <- function(...) {
   if (length(final_snpids) <= 1) {
     return(list())
   }
-  final_snpids <- sort(final_snpids)
+  final_snpids <- sort(final_snpids, method = "radix")
 
   gwases <- lapply(gwases, function(gwas) {
     gwas <- gwas[match(final_snpids, names(gwas))]

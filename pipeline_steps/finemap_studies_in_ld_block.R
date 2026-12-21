@@ -37,14 +37,17 @@ number_finemapped_results_threshold <- 3
 
 variant_annotations <- NULL
 
-load_variant_annotations <- function() {
+load_variant_annotations <- function(ld_block) {
   if (is.null(variant_annotations)) {
+    # only this block's variants are looked up, and keeping all of them in memory made every gc() take over a second
+    block <- ld_block_components(ld_block)
     variant_annotations <<- vroom::vroom(
       file.path(variant_annotation_dir, "vep_annotations_hg38.tsv.gz"),
       col_select = c("chr", "bp", "snp"),
       altrep = FALSE,
       show_col_types = FALSE
-    )
+    ) |>
+      dplyr::filter(chr == as.numeric(block$chr) & bp >= block$start & bp <= block$stop)
   }
   return(variant_annotations)
 }
@@ -107,9 +110,12 @@ main <- function() {
   message(glue::glue(
     "{args$ld_block}: Finemapping {nrow(studies_to_finemap)} / {nrow(imputed_studies)} studies"
   ))
-  ld_matrix <- vroom::vroom(paths$ld_matrix_vcor, col_names = F, show_col_types = F, altrep = F)
+  # a numeric matrix is subset per study much faster than a data frame with thousands of columns
+  ld_matrix <- vroom::vroom(paths$ld_matrix_vcor, col_names = F, show_col_types = F, altrep = F) |>
+    data.matrix() |>
+    unname()
   ld_matrix_info <- vroom::vroom(paths$ld_matrix_tsv, show_col_types = F)
-  load_variant_annotations()
+  load_variant_annotations(args$ld_block)
 
   finemapped_results_list <- lapply(seq_len(nrow(studies_to_finemap)), function(i) {
     gc()
@@ -335,12 +341,7 @@ run_susie_finemapping <- function(gwas,
   }
 
   keep <- ld_matrix_info$SNP %in% gwas$SNP
-  ld_matrix_subset <- ld_matrix[keep, keep]
-  ld_matrix_subset <- matrix(
-    as.vector(data.matrix(ld_matrix_subset)),
-    nrow = nrow(ld_matrix_subset),
-    ncol = ncol(ld_matrix_subset)
-  )
+  ld_matrix_subset <- ld_matrix[keep, keep, drop = FALSE]
   if (nrow(gwas) != nrow(ld_matrix_subset)) {
     stop(
       glue::glue("Error: {study[['file']]} GWAS {nrow(gwas)} and ld matrix {nrow(ld_matrix_subset)} should match size")

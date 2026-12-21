@@ -45,6 +45,13 @@ ld_blocks = ['{ld.ancestry}/{ld.chr}/{ld.start}-{ld.stop}'.format(ld=ld) for i, 
 extracted_studies = [s["extracted_location"] for i,s in studies_to_process.iterrows()]
 extracted_study_pattern = '{study_location}extracted_snps.tsv'
 
+### MEMORY RESERVATIONS (mem_mb), so the mem_mb cap in config.yaml throttles memory heavy jobs.
+def file_size_mb(path, default_mb):
+    try:
+        return os.path.getsize(path) / 1e6
+    except OSError:
+        return default_mb
+
 standardisation_pattern = LD_BLOCK_DATA_DIR + '{ld_block}/standardisation_complete'
 imputation_pattern = LD_BLOCK_DATA_DIR + '{ld_block}/imputation_complete'
 finemapping_pattern = LD_BLOCK_DATA_DIR + '{ld_block}/finemapping_complete'
@@ -115,10 +122,23 @@ rule all:
         static_web_files_ready_file,
         latest_results_targets
 
+def extraction_mem_mb(wildcards, attempt):
+    study_name = list(filter(bool, wildcards.study_location.split('/')))[-1]
+    study = studies_to_process[studies_to_process.study_name == study_name].iloc[0]
+    if study.data_format == 'summary_stats':
+        mem_mb = 6000 + 16 * file_size_mb(study.study_location, 2000)
+    elif study.data_format == 'ogquery':
+        mem_mb = 24000
+    else:
+        mem_mb = 8000
+    return int(mem_mb * attempt)
+
 rule extract_regions_from_studies:
     params: lambda wildcards: list(filter(bool, wildcards.study_location.split("/")))[-1]
     output: extracted_study_pattern
-    threads: 2
+    # averages 3-3.5 CPUs (mclapply(mc.cores = 10) bursts in common_extraction_functions.R and svg_helpers.R)
+    threads: 4
+    resources: mem_mb=extraction_mem_mb
     retries: 1
     run:
         study = studies_to_process[studies_to_process.study_name == str(params)]
@@ -154,6 +174,7 @@ rule organise_extracted_studies_into_ld_blocks:
     input: expand(extracted_study_pattern, study_location=extracted_studies)
     output: temporary(ld_blocks_to_process)
     threads: 1
+    resources: mem_mb=16000
     shell:
         """
         Rscript organise_extracted_regions_into_ld_blocks.R --output_file {output}
@@ -165,6 +186,7 @@ rule standardise_rule:
     output: temporary(standardisation_pattern)
     retries: 1
     threads: 1
+    resources: mem_mb=lambda wildcards, attempt: 4000 * attempt
     params:
         ld_dir=lambda wildcards, output: os.path.dirname(output[0])
     run:
@@ -182,12 +204,23 @@ rule standardise_rule:
         subprocess.run(command, shell=True)
 
 
+LD_REFERENCE_PANEL_DIR = DATA_DIR + 'ld_reference_panel_hg38/'
+
+def ld_matrix_mb(wildcards):
+    return file_size_mb(LD_REFERENCE_PANEL_DIR + wildcards.ld_block + '.unphased.vcor1.gz', 500)
+
+def impute_mem_mb(wildcards, attempt):
+    return int((1000 + 6 * ld_matrix_mb(wildcards)) * attempt)
+
 rule:
     name: 'impute_per_ld_block'
     input: standardisation_pattern
     output: temporary(imputation_pattern)
     retries: 1
-    threads: 5
+    # single threaded R: MKL threads made no difference to imputation or susie (measured)
+    threads: 1
+    resources: mem_mb=impute_mem_mb
+    priority: 10
     params:
         ld_dir=lambda wildcards, output: os.path.dirname(output[0])
     run:
@@ -204,12 +237,17 @@ rule:
                 {block_list_arg}".format(ld_block=ld_block, output=output, block_list_arg=block_list_arg)
         subprocess.run(command, shell=True)
 
+def finemap_mem_mb(wildcards, attempt):
+    return int((2000 + 19 * ld_matrix_mb(wildcards)) * attempt)
+
 rule finemap_rule:
     name: 'finemap_per_ld_block'
     input: imputation_pattern 
     output: temporary(finemapping_pattern)
     retries: 1
-    threads: 3
+    threads: 1
+    resources: mem_mb=finemap_mem_mb
+    priority: 20
     params:
         ld_dir=lambda wildcards, output: os.path.dirname(output[0])
     run:
@@ -226,10 +264,21 @@ rule finemap_rule:
                 {block_list_arg}".format(ld_block=ld_block, output=output, block_list_arg=block_list_arg)
         subprocess.run(command, shell=True)
 
+def finemapped_studies_mb(wildcards):
+    return file_size_mb(LD_BLOCK_DATA_DIR + wildcards.ld_block + '/finemapped_studies.tsv', 4) + 0.5
+
+def coloc_results_mb(wildcards):
+    return file_size_mb(LD_BLOCK_DATA_DIR + wildcards.ld_block + '/coloc_pairwise_results.tsv.gz', 100)
+
+def coloc_mem_mb(wildcards, attempt):
+    return int((2000 + 300 * finemapped_studies_mb(wildcards) ** 2 + 20 * coloc_results_mb(wildcards)) * attempt)
+
 rule coloc_rule:
     name: 'coloc_per_ld_block'
     retries: 2
-    threads: 2
+    threads: 1
+    resources: mem_mb=coloc_mem_mb
+    priority: 30
     input:
         finemap = finemapping_pattern
     output: temporary(coloc_pattern)
@@ -249,10 +298,15 @@ rule coloc_rule:
                 {block_list_arg}".format(ld_block=ld_block, output=output, block_list_arg=block_list_arg)
         subprocess.run(command, shell=True)
 
+def cluster_mem_mb(wildcards, attempt):
+    return int((2000 + 120 * finemapped_studies_mb(wildcards) ** 2 + 12 * coloc_results_mb(wildcards)) * attempt)
+
 rule clustering_rule:
     name: 'cluster_per_ld_block'
     retries: 1
-    threads: 2
+    threads: 1
+    resources: mem_mb=cluster_mem_mb
+    priority: 40
     input:
         coloc = coloc_pattern
     output: temporary(clustering_pattern)
@@ -275,7 +329,9 @@ rule clustering_rule:
 rule compare_rare_rule:
     name: 'compare_rare_per_ld_block'
     retries: 2
-    threads: 3
+    threads: 1
+    resources: mem_mb=lambda wildcards, attempt: 8000 * attempt
+    priority: 10
     input:
         standardisation = standardisation_pattern 
     output: temporary(compare_rare_pattern)

@@ -321,9 +321,34 @@ test_that("extract summary_stats: the rare half keeps only rare variants, with n
   expect_equal(extracted_snps$ld_block, second_block)
   expect_equal(extracted_snps$log_p, 9)
   extraction <- read_tsv(extracted_snps$file)
-  expect_equal(nrow(extraction), 20)
+  # of the 20 rare variants, only the 1e-9 hit is at P <= the p value threshold
+  expect_equal(nrow(extraction), 1)
   expect_true(all(extraction$EAF <= 0.01 | 1 - extraction$EAF <= 0.01))
   expect_false(file.exists(file.path(study_row$extracted_location, "svgs/full.zip")))
+})
+
+test_that("extract summary_stats: the rare half keeps only rare variants at P <= the p value threshold", {
+  local_block()
+  gwas <- rare_summary_stats_gwas()
+  rare_rows <- which(gwas$EAF == 0.002)
+  gwas$P[rare_rows[1:2]] <- c(1e-3, 1e-5)
+  common_hit <- which(gwas$P == 1e-5 & gwas$EAF > 0.01 & gwas$EAF < 0.99)
+  expect_length(common_hit, 1)
+  study_row <- summary_stats_study(
+    gwas,
+    study_name = "unit-summary-stats-rare-p",
+    variant_type = variant_types$rare_wgs,
+    p_value_threshold = 1.5e-4
+  )
+
+  result <- run_summary_stats(study_row)
+  expect_step_succeeded(result, extracted_output_file(study_row))
+
+  extraction <- read_tsv(read_extracted_snps(study_row)$file)
+  # the rare 1e-5 and 1e-9 variants are kept; the rare 1e-3 and the common 1e-5 variants are dropped
+  expect_setequal(extraction$BP, gwas$BP[rare_rows[c(2, 5)]])
+  expect_false(gwas$BP[rare_rows[1]] %in% extraction$BP)
+  expect_false(gwas$BP[common_hit] %in% extraction$BP)
 })
 
 test_that("extract summary_stats: the rare half of a GWAS without EAF is an empty extraction", {

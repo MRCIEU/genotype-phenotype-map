@@ -2697,4 +2697,149 @@ relabel_study_extractions_from_log <- function(version_results_dir, relabel_log_
 }
 
 
+# One-off (Dec 2026): the rare half ({name}-rare) of a summary_stats or ogquery GWAS now keeps only rare variants at
+# P <= its p_value_threshold (filter_rare_variants). Rare halves extracted before that change kept every rare variant
+# in any LD block whose best rare variant passed, which for a big GWAS is nearly every block. This trims their
+# extracted/ and standardised/ files to P <= threshold, in place (through a temp file that is checked first).
+# Results do not change: compare_rare, rare_significant_variants and rare_results only use
+# P <= lowest_p_value_threshold.
+# associations_full.db will then hold these studies' rare variants only where P <= threshold, as for new rare halves.
+# Every extracted block keeps at least its top hit, so no extraction disappears. The rare tsv sources (genebass,
+# backman, az_exwas) and GWAS uploads are not touched. Don't run it while the pipeline is running.
+# Studies come from latest/studies_processed.tsv.gz and, if it exists, pipeline_metadata/studies_to_process.tsv, so
+# rare halves extracted by a run that was stopped before compile are trimmed too.
+#   dry_run = TRUE: lists the studies and their file sizes, and estimates the saving from sample_files files
+#   dry_run = FALSE: trims every file and writes a per-file report to pipeline_metadata/
+trim_rare_half_files <- function(
+  studies_files = c(
+    glue::glue("{latest_results_dir}/studies_processed.tsv.gz"),
+    pipeline_metadata_file_paths()$studies_to_process
+  ),
+  dry_run = TRUE,
+  sample_files = 50,
+  mc.cores = 20
+) {
+  needed_columns <- c("study_name", "data_format", "variant_type", "p_value_threshold", "extracted_location")
+  studies_files <- studies_files[file.exists(studies_files)]
+  studies <- dplyr::bind_rows(lapply(studies_files, function(file) {
+    studies_in_file <- vroom::vroom(
+      file,
+      col_types = vroom::cols(.default = vroom::col_character()),
+      show_col_types = FALSE
+    ) |>
+      dplyr::select(dplyr::all_of(needed_columns))
+    return(studies_in_file)
+  })) |>
+    dplyr::filter(
+      data_format %in% c("summary_stats", "ogquery"),
+      !is.na(variant_type) & variant_type != variant_types$common
+    ) |>
+    dplyr::distinct(study_name, .keep_all = TRUE) |>
+    dplyr::mutate(p_value_threshold = dplyr::coalesce(as.numeric(p_value_threshold), lowest_p_value_threshold))
+
+  files <- dplyr::bind_rows(lapply(seq_len(nrow(studies)), function(i) {
+    location <- studies$extracted_location[i]
+    found <- c(
+      Sys.glob(file.path(location, "extracted", "*.tsv.gz")),
+      Sys.glob(file.path(location, "standardised", "*.tsv.gz"))
+    )
+    if (length(found) == 0) {
+      return(NULL)
+    }
+    return(data.frame(
+      study = studies$study_name[i],
+      file = found,
+      p_value_threshold = studies$p_value_threshold[i],
+      bytes_before = file.size(found)
+    ))
+  }))
+  message(glue::glue(
+    "{nrow(studies)} rare halves of summary_stats / ogquery GWAS; {nrow(files)} files, ",
+    "{round(sum(files$bytes_before) / 1e9, 1)} GB"
+  ))
+  if (nrow(files) == 0) {
+    return(invisible(files))
+  }
+
+  read_as_text <- function(file) {
+    return(vroom::vroom(
+      file,
+      delim = "\t",
+      col_types = vroom::cols(.default = vroom::col_character()),
+      show_col_types = FALSE,
+      progress = FALSE
+    ))
+  }
+  rows_to_keep <- function(gwas, p_value_threshold) {
+    p <- suppressWarnings(as.numeric(gwas$P))
+    keep <- !is.na(p) & p <= p_value_threshold
+    return(keep)
+  }
+
+  trim_one <- function(i) {
+    file <- files$file[i]
+    gwas <- read_as_text(file)
+    out <- data.frame(file = file, rows_before = nrow(gwas), rows_after = NA_integer_, bytes_after = NA_real_)
+    if (!"P" %in% colnames(gwas)) {
+      out$status <- "no P column, left as is"
+      return(out)
+    }
+    keep <- rows_to_keep(gwas, files$p_value_threshold[i])
+    out$rows_after <- sum(keep)
+    if (all(keep)) {
+      out$bytes_after <- files$bytes_before[i]
+      out$status <- "already trimmed"
+      return(out)
+    }
+    if (dry_run) {
+      out$status <- "would trim"
+      return(out)
+    }
+    temp_file <- sub("\\.tsv\\.gz$", ".trim_tmp.tsv.gz", file)
+    vroom::vroom_write(gwas[keep, ], temp_file, delim = "\t", na = "NA")
+    written <- read_as_text(temp_file)
+    written_matches <- nrow(written) == sum(keep) && identical(colnames(written), colnames(gwas)) &&
+      identical(as.data.frame(written), as.data.frame(gwas[keep, ]))
+    if (!written_matches) {
+      unlink(temp_file)
+      out$status <- "check failed, left as is"
+      return(out)
+    }
+    file.rename(temp_file, file)
+    out$bytes_after <- file.size(file)
+    out$status <- "trimmed"
+    return(out)
+  }
+
+  if (dry_run) {
+    set.seed(1)
+    sampled <- sample(seq_len(nrow(files)), min(sample_files, nrow(files)))
+    report <- dplyr::bind_rows(parallel::mclapply(sampled, trim_one, mc.cores = mc.cores))
+    kept_fraction <- sum(report$rows_after, na.rm = TRUE) / sum(report$rows_before[!is.na(report$rows_after)])
+    by_study <- files |>
+      dplyr::group_by(study) |>
+      dplyr::summarise(files = dplyr::n(), gb = round(sum(bytes_before) / 1e9, 2), .groups = "drop") |>
+      dplyr::arrange(dplyr::desc(gb))
+    print(head(by_study, 20))
+    message(glue::glue(
+      "Dry run: in {nrow(report)} sampled files, {round(100 * kept_fraction, 2)}% of rows have P <= threshold. ",
+      "Run with dry_run = FALSE to trim."
+    ))
+    return(invisible(list(files = files, sample = report)))
+  }
+
+  report <- dplyr::bind_rows(parallel::mclapply(seq_len(nrow(files)), trim_one, mc.cores = mc.cores))
+  report <- dplyr::left_join(files, report, by = "file")
+  report_file <- glue::glue("{pipeline_metadata_dir}/trim_rare_half_files_{format(Sys.Date(), '%Y%m%d')}.tsv")
+  vroom::vroom_write(report, report_file)
+  message(glue::glue(
+    "Trimmed {sum(report$status == 'trimmed')} of {nrow(report)} files: ",
+    "{round(sum(report$bytes_before) / 1e9, 1)} GB -> ",
+    "{round(sum(dplyr::coalesce(report$bytes_after, report$bytes_before)) / 1e9, 1)} GB. ",
+    "Not trimmed: {sum(!report$status %in% c('trimmed', 'already trimmed'))} (see {report_file})"
+  ))
+  return(invisible(report))
+}
+
+
 dedupe_studies_processed()

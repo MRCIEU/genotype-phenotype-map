@@ -254,8 +254,10 @@ change_column_names <- function(gwas, columns = list(), remove_extra_columns = F
 rare_eaf_min_threshold <- 0.000012
 rare_eaf_max_threshold <- 0.01
 
-#' filter_rare_variants: keeps autosomal variants whose minor allele frequency is within the rare EAF bounds
-filter_rare_variants <- function(gwas) {
+#' filter_rare_variants: keeps autosomal variants whose minor allele frequency is within the rare EAF bounds.
+#'   With p_value_threshold, it also keeps only those with P <= p_value_threshold (the rare half of a summary
+#'   stats GWAS). The rare tsv sources pass none: their files were filtered when they were pulled.
+filter_rare_variants <- function(gwas, p_value_threshold = NULL) {
   study_cols <- colnames(gwas)
 
   if (!all(c("CHR", "P", "EAF") %in% study_cols)) {
@@ -271,6 +273,9 @@ filter_rare_variants <- function(gwas) {
       )
     ) |>
     dplyr::arrange(CHR, BP)
+  if (!is.null(p_value_threshold) && !is.na(p_value_threshold)) {
+    gwas_filt <- dplyr::filter(gwas_filt, !is.na(P) & P <= p_value_threshold)
+  }
   return(gwas_filt)
 }
 
@@ -427,7 +432,8 @@ extract_summary_stats_regions <- function(
     time_taken <- diff_time_taken(start_time)
     message(glue::glue("Time taken to convert reference build: {time_taken}"))
 
-    # The rare half of a GWAS ({name}-rare) keeps only its rare variants, and has no SVGs or full extractions
+    # The rare half of a GWAS ({name}-rare) keeps only its rare variants at P <= p_value_threshold, and has no SVGs
+    # or full extractions
     is_rare_study <- !is.null(study_metadata$variant_type) && !is.na(study_metadata$variant_type) &&
       study_metadata$variant_type != variant_types$common
     if (is_rare_study) {
@@ -436,9 +442,9 @@ extract_summary_stats_regions <- function(
         vroom::vroom_write(data.frame(), extracted_output_file)
         return(invisible(NULL))
       }
-      gwas <- filter_rare_variants(gwas)
+      gwas <- filter_rare_variants(gwas, p_value_threshold)
       if (nrow(gwas) == 0) {
-        message(glue::glue("{study_metadata$study_name}: no rare variants to extract"))
+        message(glue::glue("{study_metadata$study_name}: no rare variants at P <= {p_value_threshold} to extract"))
         vroom::vroom_write(data.frame(), extracted_output_file)
         return(invisible(NULL))
       }

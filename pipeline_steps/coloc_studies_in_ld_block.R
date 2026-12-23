@@ -290,17 +290,29 @@ run_coloc_for_study_pairs <- function(study_pairs, studies_to_colocalise, coloc_
   if (!is.na(worker_guid) && nrow(study_pairs) > 0) {
     main_pipeline_coloc_file <- main_pipeline_ld_block_file_paths(ld_block)$coloc_pairwise
     if (file.exists(main_pipeline_coloc_file)) {
+      # Filtered while streaming: the main pipeline file can hold tens of millions of pairs (up to ~20 GB to read
+      # whole), and only pairs between studies in this run's pairs are kept
+      studies_in_pairs <- unique(c(study_pairs$unique_study_a, study_pairs$unique_study_b))
+      studies_in_pairs_file <- tempfile(fileext = ".txt")
+      writeLines(studies_in_pairs, studies_in_pairs_file)
+      awk_program <- paste(
+        "NR == FNR {ids[$1]; next}",
+        "FNR == 1 {for (i = 1; i <= NF; i++) {",
+        "if ($i == \"unique_study_a\") a = i; if ($i == \"unique_study_b\") b = i",
+        "}; print; next}",
+        "($a in ids) && ($b in ids)"
+      )
+      filter_command <- paste(
+        "zcat", shQuote(main_pipeline_coloc_file),
+        "| awk -F '\\t'", shQuote(awk_program), shQuote(studies_in_pairs_file), "-"
+      )
       main_pipeline_coloc <- vroom::vroom(
-        main_pipeline_coloc_file,
+        pipe(filter_command),
         delim = "\t",
+        col_types = coloc_pairwise_results_column_types,
         show_col_types = FALSE
       )
-
-      studies_in_pairs <- unique(c(study_pairs$unique_study_a, study_pairs$unique_study_b))
-      main_pipeline_coloc <- main_pipeline_coloc |>
-        dplyr::filter(
-          unique_study_a %in% studies_in_pairs & unique_study_b %in% studies_in_pairs
-        )
+      unlink(studies_in_pairs_file)
 
       coloc_results <- dplyr::bind_rows(coloc_results, main_pipeline_coloc)
       message(glue::glue(

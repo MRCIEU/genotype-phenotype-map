@@ -23,7 +23,7 @@ parser <- argparser::add_argument(
   default = NULL
 )
 args <- argparser::parse_args(parser)
-parallel_block_processing <- as.numeric(Sys.getenv("PIPELINE_PARALLEL_BLOCK_PROCESSING", "5"))
+parallel_block_processing <- as.numeric(Sys.getenv("PIPELINE_PARALLEL_BLOCK_PROCESSING", "6"))
 memory_intensive_parallel_block_processing <- as.numeric(
   Sys.getenv("PIPELINE_MEMORY_INTENSIVE_PARALLEL_BLOCK_PROCESSING", "2")
 )
@@ -329,6 +329,7 @@ process_message <- function(original_gwas_info, original_payload = NULL) {
       processed_blocks_memory_intensive <- parallel::mclapply(
         blocks_memory_intensive,
         mc.cores = memory_intensive_parallel_block_processing,
+        mc.preschedule = FALSE,
         function(block) {
           return(process_single_block(block, gwas_info))
         }
@@ -339,6 +340,7 @@ process_message <- function(original_gwas_info, original_payload = NULL) {
       processed_blocks_parallel <- parallel::mclapply(
         blocks_parallel,
         mc.cores = parallel_block_processing,
+        mc.preschedule = FALSE,
         function(block) {
           return(process_single_block(block, gwas_info))
         }

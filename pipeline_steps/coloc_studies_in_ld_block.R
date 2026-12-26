@@ -2,6 +2,7 @@ source("constants.R")
 library(dplyr)
 dplyr.summarise.inform <- FALSE
 
+set.seed(42)
 bp_range <- 50000
 
 coloc_p1 <- 1e-4

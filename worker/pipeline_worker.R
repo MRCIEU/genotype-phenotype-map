@@ -799,7 +799,8 @@ send_update_gwas_upload <- function(gwas_info, success, failure_reason, results 
       coloc_pairs = results$coloc_pairwise_results,
       study_extractions = results$study_extractions,
       coloc_groups = results$coloc_clustered_results,
-      associations = results$associations
+      associations = results$associations,
+      rare_results = dplyr::select(results$rare_results, -dplyr::any_of("file"))
     )
     if (length(results$compare_updates) > 0) {
       put_body$compare_updates <- results$compare_updates
@@ -816,7 +817,7 @@ send_update_gwas_upload <- function(gwas_info, success, failure_reason, results 
 
   response <- httr::PUT(
     url = api_url,
-    body = jsonlite::toJSON(put_body, auto_unbox = TRUE, na = "null"),
+    body = jsonlite::toJSON(put_body, auto_unbox = TRUE, na = "null", digits = NA),
     httr::add_headers("Content-Type" = "application/json"),
     httr::timeout(1200)
   )

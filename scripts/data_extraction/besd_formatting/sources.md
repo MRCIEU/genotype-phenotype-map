@@ -120,6 +120,8 @@ dat[, `:=`(PROBE_BP = BP - DISTANCE, STRAND = sub(".*([+-])$", "\\1", PROBE))]
 - **The ingested sQTL probe ids have no ENSG**, but the scripts here would add one. That would make them new studies, so rename the
   probes to the old ids if this source is ever rebuilt.
 - The trans sets (`sparse`, only P < 1e-5) were made from `untargeted_trans/` with a script that is not in this repository.
+- Known fault: for genes with a P < 1e-150 (156 of the 547 on chr22), the SEs of the variants with a higher P are up to 4% higher
+  than in the source, and those of the others are not.
 - Known fault: SNPs at round positions were written as `1.6e+07`, which smr read as position 1. This is one SNP in each of
   `cis-chr1` and the eQTL `trans`, and five in the sQTL `trans`.
 
@@ -145,6 +147,32 @@ dat[, P := 10^-LOG10P]
 
 - The ingested probe ids have no ENSG: leave `ENSG` out and set `GENE`, `PROBE_CHR` and `PROBE_BP` to keep it so.
 - The probe positions were GRCh37 at first. They were lifted in November 2026 (`*_backup.epi` are the originals).
+
+## Western et al. CSF proteins
+
+- Western et al., *Nat Genet* 2024, `10.1038/s41588-024-01972-8`. Cerebrospinal fluid, SomaScan 7k, up to 3,506 European
+  individuals, genome-wide, 7.3 to 7.5 million variants. Registered in December 2026.
+- GWAS Catalog `GCST90421033` to `GCST90428040`: 7,008 PLINK2 files on GRCh38, one per aptamer, in
+  `/local-scratch/data/raw/csf_western2024/`. Output `Western-CSF-pQTL/01` to `48`, dense BESDs.
+- `columns` are the ones that are in `format_qtl_to_esd.R` now. A row per aptamer in the manifest, with `PROBE` (`10000_28`), `ENSG`
+  and `GENE`.
+- **The sample size differs between proteins** (2,326 to 3,506, from the Catalog), so each BESD has proteins with the same one:
+  01-23 have 3,506, 24-27 3,334, 28 3,283, 29 3,111, 30-35 2,721, 36-46 2,549, 47 2,498 and 48 2,326.
+- The Catalog only gives the protein's name, and the aptamer if a name is there more than once (`(analyte X11591.43)`). The names
+  are those of SomaLogic's 7k menu (`example_data_v4.1_plasma.adat` in `github.com/SomaLogic/SomaLogic-Data`), which has the
+  aptamer, UniProt and gene symbol. The accessions are in the order of that menu, without exception.
+  `proteins.tsv` in the raw data folder has the result, with the proteins that were left out, and `manifest.tsv` is what the
+  BESDs were made from. Of the 867 proteins with a signal of |z| > 12, 68% have their strongest one within 1 Mb of their own gene,
+  and 17% at `APOE`.
+- Of the 7,008, 6,732 were made. Left out: 270 with a gene on chrX or chrY, three that are not human proteins, and three
+  whose gene has no position.
+- Aptamers for a protein complex have the ENSG of its first gene.
+- `GCST90425870` (activated protein C) is one of the aptamers 3758-63 and 3758-68: the Catalog does not say which, so its
+  probe id is `3758`.
+- The SEs of the proteins with a P < 1e-150 were set to those of the source afterwards, as smr had only replaced a part of them.
+  `format_qtl_to_esd.R` takes care of this since.
+- Proteins whose gene is only on alternate contigs (such as `KIR2DS2` and `LILRA3`) are placed at a neighbouring gene and have
+  no ENSG.
 
 ## Others
 

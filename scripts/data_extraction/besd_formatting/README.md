@@ -44,6 +44,10 @@ or checksum against the publisher's. Then find out, from the first rows and the 
 - **Sample size** (per tissue or cell type if they differ), ancestry (the pipeline only has a EUR LD panel), tissue.
 - **Layout**: a file per chromosome, tissue or probe, and how large it is once read.
 
+For the GWAS Catalog, `https://www.ebi.ac.uk/gwas/rest/api/v2/studies?pubmed_id=...&size=500&page=0` lists the accessions with
+their trait and sample size. Ask for one page at a time. Get the files over `ftp://`, with 6 connections at most: over
+`https://` EBI drops many of them. Each folder has an `md5sum.txt`.
+
 ## 2. Pick the route
 
 | The source is | Route |
@@ -78,7 +82,8 @@ Write a tab-separated file with a row per input, for example `/local-scratch/dat
 | `PROBE`, `ENSG`, `GENE`, `PROBE_CHR`, `PROBE_BP`, `STRAND` | Only for sources with a file per probe: rows with the same `output` go into the same BESD |
 
 Each output is read into memory at once, so split what is large: by chromosome (a `command` with `awk` can do that), or for
-genome-wide sources with a file per probe, into outputs of about 150 probes. Commands that worked before:
+genome-wide sources with a file per probe, into outputs of about 150 probes. A BESD has one sample size, so if it differs
+between probes, put those with the same one together. Commands that worked before:
 
 ```bash
 # VCF
@@ -121,6 +126,8 @@ At the top of `format_qtl_to_esd.R`:
   anything that is not named after its gene.
 - Stops if `P` does not fit `BETA` and `SE`. This matters because **smr replaces the SE by `abs(beta) / z`, with z from P**. If
   the source's P is not the nominal two-sided P, leave `P` out of `columns`, and it is computed.
+- Keeps the source's SEs for probes with a P < 1e-150. smr does not replace the SE below that, so with P from a t-test the SEs of
+  such a probe would jump there: by 5 to 7% in the CSF proteins, and 4% in INTERVAL, which was ingested like that.
 
 A missing `EAF` is fine: the pipeline takes it from the LD panel.
 
@@ -138,9 +145,14 @@ Both skip outputs that are complete, so a run that was cut off can be restarted.
 `.json` in `$work/flists`, and its files in the output folder. An output of 12 million rows takes about 2 minutes. Each job needs
 about 0.6 GB of memory per million rows, so mind that with `--jobs`. Delete `$work/esd` once the BESDs are checked, it is large.
 
-**For trans results**, `smr --make-besd` only keeps SNPs within 2 Mb of the probe, SNPs within 1 Mb of one with P < 5e-8, and
-others with P < 1e-5. That is enough for the pipeline and much smaller. Adding `--make-besd-dense` to `make_besd.sh` keeps
-everything, as in UKB-PPP (366 GB).
+**For genome-wide or trans results**, add `--make-besd-dense` to `make_besd.sh`, which keeps everything. By default smr only keeps
+SNPs within 2 Mb of the probe, SNPs within 1 Mb of one with P < 5e-8, and others with P < 1e-5. The pipeline extracts every LD
+block with a P below the `p_value_threshold` of the study list, which is 1.5e-4 for most sources. So the default silently loses
+most of those blocks: three CSF proteins had about 290 each, of which 0 to 2 had a P < 5e-8.
+
+**A file per probe with genome-wide results** is a big job: per probe of 7 million variants, about 45 s to format, 35 s for smr
+and 0.6 GB of text in `$work/esd`. Outputs run in parallel, but the probes of one output do not. So give each output its own work
+folder, and delete its `esd` folder as soon as its BESD has been compared with the source. smr needs about 4 GB of memory.
 
 ## 3b. BESDs on GRCh37
 
@@ -191,6 +203,10 @@ beta flips when the alleles are reordered:
 ```bash
 image smr --beqtl-summary /local-scratch/data/hg38/SOURCE/chr22 --query 5e-8 --probe PROBE_ID --out /tmp/probe
 ```
+
+**Genes from names.** If the source only has gene symbols, match them with `gene_info.tsv` by name, then through the ENSG that
+GENCODE has for the symbol, and only then by alias. `gene_info.tsv` has no genes on chrX, so by alias an X-linked gene can end up
+as another gene: `FHL1` is also an alias of `CFH`. Probes on chrX, chrY and chrM cannot be ingested.
 
 **Genes that do not link.** `check_besd.py` counts them. Look up their ENSGs with a POST to
 `https://rest.ensembl.org/archive/id`, which gives `is_current` and `possible_replacement`:

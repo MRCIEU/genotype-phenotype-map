@@ -15,3 +15,4 @@ interval,INTERVAL,https://www.intervalrna.org.uk/,https://doi.org/10.1038/s41588
 decode,DECODE,https://www.decode.com/summarydata/,https://doi.org/10.1038/s41588-021-00978-w
 manual,Bespoke study summary statistics,,
 broadaway,Broadaway Liver eQTL,https://mohlke.web.unc.edu/data/,https://doi.org/10.1016/j.ajhg.2024.07.017
+western,Western CSF pQTL,https://www.ebi.ac.uk/gwas/publications/39528825,https://doi.org/10.1038/s41588-024-01972-8

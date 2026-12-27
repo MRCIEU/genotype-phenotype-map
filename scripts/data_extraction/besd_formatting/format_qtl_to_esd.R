@@ -7,19 +7,20 @@ source("pipeline_steps/common_extraction_functions.R")
 options(scipen = 999)
 
 # ---- Edit this part for each source ----------------------------------------------------------------------------------
-# These values are for Broadaway et al. (liver eQTL): see sources.md for the other sources.
+# These values are for Western et al. (CSF proteins): see sources.md for the other sources.
 
 # Column of the source that holds each field. CHR, BP, EA (effect allele), OA, BETA, SE and PROBE are needed, but
 # adapt_source can also make them. EAF, P, ENSG, GENE, PROBE_CHR, PROBE_BP and STRAND are used if the source has them.
 # Columns that only adapt_source needs can have any other name
 columns <- c(
-  CHR = "CHR", BP = "POS", EA = "EA", OA = "NEA", EAF = "EAF", BETA = "Beta", SE = "SE", P = "PVAL", PROBE = "ENSG",
-  GENE = "GeneSymbol"
+  CHR = "chromosome", BP = "base_pair_location", EA = "effect_allele", OA = "other_allele",
+  EAF = "effect_allele_frequency", BETA = "beta", SE = "standard_error", LOG10P = "neg_log_10_p_value"
 )
 
 # Whatever the column names cannot express. dat is a data.table with the names above, dataset is the row of the
 # manifest. README.md has examples
 adapt_source <- function(dat, dataset) {
+  dat[, P := 10^-LOG10P]
   return(dat)
 }
 
@@ -215,6 +216,10 @@ clean_variants <- function(dat) {
   if (!is.na(z_ratio) && abs(z_ratio - 1) > 0.1) {
     stop("P does not fit BETA and SE: their z scores are ", signif(z_ratio, 3), " times those of P. See README.md")
   }
+  # Below 1e-150 smr keeps the SE. A probe with such a P keeps it for all of its variants, or its SEs would jump there
+  dat[, lowest_p := min(P), by = PROBE]
+  dat[lowest_p < 1e-150, P := 2 * pnorm(-abs(BETA / SE))]
+  dat[, lowest_p := NULL]
   return(dat)
 }
 

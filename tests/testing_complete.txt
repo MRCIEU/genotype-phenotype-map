@@ -1,1 +1,2 @@
-SUCCESS: All tests passed on branch: feature/map-version
+SUCCESS: All tests passed on branch: feature/common-rare-gwas-ingestion
+Tested commit: 23b6a7132f905502d7ec9acb20d9045052a15b67

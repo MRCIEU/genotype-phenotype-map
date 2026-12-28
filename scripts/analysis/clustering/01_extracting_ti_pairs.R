@@ -58,8 +58,9 @@ term_tab <- assocs |>
 # Derive table of ingested GPMAP study traits to match
 # Retain common variant studies (colocalisation has not been run for rare exome variant studies)
 
-gpmapr::select_api("local")
+options(gpmap_url = "http://localhost:8000")
 gpmap_traits <- gpmapr::all_traits() |>
+  dplyr::rename(trait = pipeline_id) |>
   dplyr::filter(variant_type == "Common") |>
   dplyr::filter(duplicated(trait_name) == FALSE)
 

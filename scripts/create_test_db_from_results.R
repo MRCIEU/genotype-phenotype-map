@@ -29,6 +29,8 @@ parser <- argparser::add_argument(
 )
 args <- argparser::parse_args(parser)
 
+dummy_upload_guid <- "00000000-0000-4000-8000-000000000001"
+
 main <- function() {
   study_ids <- split_string_into_vector(args$study_ids)
 
@@ -43,12 +45,14 @@ main <- function() {
   associations_db_file <- file.path(args$results_dir, "associations_small.db")
   associations_full_db_file <- file.path(args$results_dir, "associations_full_small.db")
   coloc_pairs_db_file <- file.path(args$results_dir, "coloc_pairs_small.db")
+  gwas_upload_db_file <- file.path(args$results_dir, "gwas_upload_small.db")
 
   unlink(studies_db_file)
   unlink(ld_db_file)
   unlink(associations_db_file)
   unlink(associations_full_db_file)
   unlink(coloc_pairs_db_file)
+  unlink(gwas_upload_db_file)
 
   orig_studies_con <- duckdb::dbConnect(duckdb::duckdb(shared_home = TRUE), orig_studies_db_file, read_only = TRUE)
   orig_ld_con <- duckdb::dbConnect(
@@ -69,6 +73,7 @@ main <- function() {
   associations_con <- duckdb::dbConnect(duckdb::duckdb(shared_home = TRUE), associations_db_file)
   associations_full_con <- duckdb::dbConnect(duckdb::duckdb(shared_home = TRUE), associations_full_db_file)
   coloc_pairs_con <- duckdb::dbConnect(duckdb::duckdb(shared_home = TRUE), coloc_pairs_db_file)
+  gwas_upload_con <- duckdb::dbConnect(duckdb::duckdb(shared_home = TRUE), gwas_upload_db_file)
 
   # remove text of foreign key constraints from all tables
   lapply(studies_db, \(table) {
@@ -84,6 +89,7 @@ main <- function() {
 
   DBI::dbExecute(ld_con, ld_table$query)
   DBI::dbExecute(coloc_pairs_con, coloc_pairs_significant_table$query)
+  lapply(gwas_upload_db, \(table) DBI::dbExecute(gwas_upload_con, table$query))
 
   study_sources <- DBI::dbGetQuery(orig_studies_con, "SELECT * FROM study_sources")
   DBI::dbAppendTable(studies_con, "study_sources", study_sources)
@@ -118,6 +124,23 @@ main <- function() {
   DBI::dbAppendTable(studies_con, "coloc_groups", coloc_groups)
   DBI::dbAppendTable(studies_con, "coloc_groups_wide", coloc_groups_wide)
 
+  rare_results_groups <- DBI::dbGetQuery(
+    orig_studies_con,
+    sprintf(
+      "SELECT rare_result_group_id FROM rare_results WHERE study_id IN (%s)",
+      paste(study_ids, collapse = ",")
+    )
+  )
+  rare_results_groups <- DBI::dbGetQuery(
+    orig_studies_con,
+    sprintf(
+      "SELECT * FROM rare_results WHERE rare_result_group_id IN (%s)",
+      paste(rare_results_groups$rare_result_group_id, collapse = ",")
+    )
+  )
+  DBI::dbAppendTable(studies_con, "rare_results", rare_results_groups)
+
+  study_ids <- unique(c(study_ids, rare_results_groups$study_id))
 
   studies <- DBI::dbGetQuery(
     orig_studies_con,
@@ -140,40 +163,23 @@ main <- function() {
   )
   DBI::dbAppendTable(studies_con, "trait_duplicates", trait_duplicates)
 
+  study_extraction_ids <- unique(c(coloc_groups$study_extraction_id, rare_results_groups$study_extraction_id))
   study_extractions <- DBI::dbGetQuery(
     orig_studies_con,
     sprintf(
       "SELECT * FROM study_extractions WHERE id IN (%s)",
-      paste(coloc_groups$study_extraction_id, collapse = ",")
+      paste(study_extraction_ids, collapse = ",")
     )
   )
   study_extractions_wide <- DBI::dbGetQuery(
     orig_studies_con,
     sprintf(
       "SELECT * FROM study_extractions_wide WHERE id IN (%s)",
-      paste(coloc_groups$study_extraction_id, collapse = ",")
+      paste(study_extraction_ids, collapse = ",")
     )
   )
-
-  all_study_ids <- unique(c(traits$study_id, studies$id))
   DBI::dbAppendTable(studies_con, "study_extractions", study_extractions)
   DBI::dbAppendTable(studies_con, "study_extractions_wide", study_extractions_wide)
-
-  rare_results_groups <- DBI::dbGetQuery(
-    orig_studies_con,
-    sprintf(
-      "SELECT rare_result_group_id FROM rare_results WHERE study_id IN (%s)",
-      paste(all_study_ids, collapse = ",")
-    )
-  )
-  rare_results_groups <- DBI::dbGetQuery(
-    orig_studies_con,
-    sprintf(
-      "SELECT * FROM rare_results WHERE rare_result_group_id IN (%s)",
-      paste(rare_results_groups$rare_result_group_id, collapse = ",")
-    )
-  )
-  DBI::dbAppendTable(studies_con, "rare_results", rare_results_groups)
 
   rare_results <- DBI::dbGetQuery(
     orig_studies_con,
@@ -308,11 +314,147 @@ main <- function() {
   )
   DBI::dbAppendTable(ld_con, "ld", ld_to_keep)
 
+  # A dummy GWAS upload, stored the way the API stores a completed one. It copies the requested studies, so it is in
+  # all of their coloc groups and, through its rare half ({guid}-rare), all of their rare result groups.
+  # Ids are left to the tables' sequences, so that uploads added later don't clash with them.
+  copied_study_ids <- as.integer(split_string_into_vector(args$study_ids))
+  copied_study <- dplyr::filter(studies, id == copied_study_ids[1])
+  DBI::dbAppendTable(gwas_upload_con, "gwas_upload", data.frame(
+    guid = dummy_upload_guid,
+    email = "dummy@example.com",
+    name = "Dummy GWAS upload",
+    sample_size = copied_study$sample_size,
+    ancestry = copied_study$ancestry,
+    variable_type = copied_study$variable_type,
+    is_published = FALSE,
+    should_be_added = FALSE,
+    status = "completed",
+    created_at = as.POSIXct("2025-01-01", tz = "UTC"),
+    updated_at = as.POSIXct("2025-01-01", tz = "UTC")
+  ))
+  upload_id <- DBI::dbGetQuery(gwas_upload_con, "SELECT id FROM gwas_upload")$id
+
+  # One upload extraction per group, copied from the requested study in that group
+  snps <- dplyr::select(variant_annotations, variant_id = id, snp)
+  copied_colocs <- coloc_groups_wide |>
+    dplyr::filter(study_id %in% copied_study_ids) |>
+    dplyr::arrange(coloc_group_id, study_id) |>
+    dplyr::distinct(coloc_group_id, .keep_all = TRUE) |>
+    dplyr::inner_join(snps, by = "variant_id") |>
+    dplyr::group_by(ld_block) |>
+    dplyr::mutate(
+      study = dummy_upload_guid,
+      unique_study_id = paste0(study, "_", ld_block, "_", dplyr::row_number()),
+      file = paste0(
+        "gwas_upload/", dummy_upload_guid, "/finemapped/",
+        gsub("[/-]", "_", ld_block), "_", dplyr::row_number(), ".tsv.gz"
+      )
+    ) |>
+    dplyr::ungroup()
+  copied_rare_results <- rare_results |>
+    dplyr::filter(study_id %in% copied_study_ids) |>
+    dplyr::arrange(rare_result_group_id, study_id) |>
+    dplyr::distinct(rare_result_group_id, .keep_all = TRUE) |>
+    dplyr::inner_join(snps, by = "variant_id") |>
+    dplyr::mutate(
+      study = paste0(dummy_upload_guid, "-rare"),
+      file_prefix = paste0(sub("/.*", "", ld_block), "_", chr, "_", bp),
+      unique_study_id = paste0(study, "_", file_prefix, gsub("_", "-", sub("^[^_]*", "", snp))),
+      file = paste0("gwas_upload/", dummy_upload_guid, "/rare/standardised/", file_prefix, ".tsv.gz")
+    )
+
+  upload_extractions <- dplyr::bind_rows(copied_colocs, copied_rare_results) |>
+    dplyr::mutate(gwas_upload_id = upload_id)
+  DBI::dbAppendTable(gwas_upload_con, "study_extractions", dplyr::select(
+    upload_extractions,
+    gwas_upload_id, variant_id, snp, ld_block_id, unique_study_id, study, file, chr, bp, min_p, ld_block
+  ))
+  upload_extraction_ids <- DBI::dbGetQuery(
+    gwas_upload_con,
+    "SELECT id AS upload_study_extraction_id, unique_study_id FROM study_extractions"
+  )
+  upload_extractions <- dplyr::inner_join(upload_extractions, upload_extraction_ids, by = "unique_study_id")
+
+  upload_coloc_groups <- coloc_groups |>
+    dplyr::rename(existing_study_extraction_id = study_extraction_id) |>
+    dplyr::bind_rows(dplyr::filter(upload_extractions, !is.na(coloc_group_id))) |>
+    dplyr::mutate(gwas_upload_id = upload_id) |>
+    dplyr::select(
+      gwas_upload_id, coloc_group_id, existing_study_extraction_id, upload_study_extraction_id,
+      variant_id, ld_block_id, h4_connectedness, h3_connectedness
+    )
+  DBI::dbAppendTable(gwas_upload_con, "coloc_groups", upload_coloc_groups)
+
+  existing_rare_results <- rare_results |>
+    dplyr::filter(rare_result_group_id %in% copied_rare_results$rare_result_group_id)
+  upload_rare_results <- existing_rare_results |>
+    dplyr::rename(existing_study_id = study_id, existing_study_extraction_id = study_extraction_id) |>
+    dplyr::bind_rows(dplyr::filter(upload_extractions, !is.na(rare_result_group_id))) |>
+    dplyr::mutate(gwas_upload_id = upload_id) |>
+    dplyr::select(
+      gwas_upload_id, rare_result_group_id, existing_study_id, existing_study_extraction_id,
+      upload_study_extraction_id, variant_id, ld_block_id, gene_id, min_p
+    )
+  DBI::dbAppendTable(gwas_upload_con, "rare_results", upload_rare_results)
+
+  # The upload has the coloc pairs of the extractions it copies, plus a pair with each of those extractions
+  upload_coloc_pairs <- dplyr::bind_rows(
+    dplyr::rename(
+      coloc_pairs,
+      copied_id = study_extraction_a_id, existing_study_extraction_b_id = study_extraction_b_id
+    ),
+    dplyr::rename(
+      coloc_pairs,
+      copied_id = study_extraction_b_id, existing_study_extraction_b_id = study_extraction_a_id
+    ),
+    dplyr::transmute(
+      copied_colocs,
+      copied_id = study_extraction_id,
+      existing_study_extraction_b_id = study_extraction_id,
+      ld_block_id,
+      h3 = 0.01,
+      h4 = 0.99,
+      false_positive = FALSE,
+      false_negative = FALSE
+    )
+  ) |>
+    dplyr::inner_join(
+      dplyr::select(
+        upload_extractions,
+        copied_id = study_extraction_id, upload_study_extraction_a_id = upload_study_extraction_id
+      ),
+      by = "copied_id"
+    ) |>
+    dplyr::mutate(gwas_upload_id = upload_id, ignore = FALSE) |>
+    dplyr::select(
+      gwas_upload_id, upload_study_extraction_a_id, existing_study_extraction_b_id, ld_block_id,
+      h3, h4, false_positive, false_negative, ignore
+    )
+  DBI::dbAppendTable(gwas_upload_con, "coloc_pairs", upload_coloc_pairs)
+
+  # study_id is the upload's id for its own associations, the GP map studies have existing_study_id instead
+  upload_associations <- dplyr::bind_rows(
+    associations |>
+      dplyr::semi_join(upload_extractions, by = c("study_id", "variant_id")) |>
+      dplyr::distinct(variant_id, .keep_all = TRUE) |>
+      dplyr::mutate(study_id = upload_id),
+    associations |>
+      dplyr::semi_join(dplyr::bind_rows(coloc_groups, existing_rare_results), by = c("study_id", "variant_id")) |>
+      dplyr::rename(existing_study_id = study_id)
+  ) |>
+    dplyr::mutate(gwas_upload_id = upload_id)
+  DBI::dbAppendTable(gwas_upload_con, "associations", upload_associations)
+  message(
+    "Created dummy GWAS upload ", dummy_upload_guid, " in ", nrow(copied_colocs), " coloc groups and ",
+    nrow(copied_rare_results), " rare result groups"
+  )
+
   DBI::dbDisconnect(studies_con, shutdown = TRUE)
   DBI::dbDisconnect(ld_con, shutdown = TRUE)
   DBI::dbDisconnect(associations_con, shutdown = TRUE)
   DBI::dbDisconnect(associations_full_con, shutdown = TRUE)
   DBI::dbDisconnect(coloc_pairs_con, shutdown = TRUE)
+  DBI::dbDisconnect(gwas_upload_con, shutdown = TRUE)
   return()
 }
 

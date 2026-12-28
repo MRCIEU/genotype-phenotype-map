@@ -295,6 +295,113 @@ test_that("extract summary_stats: worker uploads are read from study_metadata.js
   expect_false(dir.exists(file.path(worker_dir, "svgs")))
 })
 
+#' summary_stats_gwas() with only common variants, except 20 rare ones in the second block, one of them a 1e-9 hit
+rare_summary_stats_gwas <- function() {
+  gwas <- dplyr::mutate(summary_stats_gwas(), EAF = pmin(pmax(EAF, 0.05), 0.95))
+  bounds <- block_bounds(second_block)
+  rare_rows <- which(gwas$BP > bounds$start & gwas$BP < bounds$stop)[1:20]
+  gwas$EAF[rare_rows] <- c(rep(0.002, 10), rep(0.999, 10))
+  gwas$P[rare_rows[5]] <- 1e-9
+  return(gwas)
+}
+
+test_that("extract summary_stats: the rare half keeps only rare variants, with no SVGs or full extractions", {
+  local_block()
+  study_row <- summary_stats_study(
+    rare_summary_stats_gwas(),
+    study_name = "unit-summary-stats-rare",
+    variant_type = variant_types$rare_wgs,
+    extract_all_ld_blocks = TRUE
+  )
+
+  result <- run_summary_stats(study_row)
+  expect_step_succeeded(result, extracted_output_file(study_row))
+
+  extracted_snps <- read_extracted_snps(study_row)
+  expect_equal(extracted_snps$ld_block, second_block)
+  expect_equal(extracted_snps$log_p, 9)
+  extraction <- read_tsv(extracted_snps$file)
+  # of the 20 rare variants, only the 1e-9 hit is at P <= the p value threshold
+  expect_equal(nrow(extraction), 1)
+  expect_true(all(extraction$EAF <= 0.01 | 1 - extraction$EAF <= 0.01))
+  expect_false(file.exists(file.path(study_row$extracted_location, "svgs/full.zip")))
+})
+
+test_that("extract summary_stats: the rare half keeps only rare variants at P <= the p value threshold", {
+  local_block()
+  gwas <- rare_summary_stats_gwas()
+  rare_rows <- which(gwas$EAF == 0.002)
+  gwas$P[rare_rows[1:2]] <- c(1e-3, 1e-5)
+  common_hit <- which(gwas$P == 1e-5 & gwas$EAF > 0.01 & gwas$EAF < 0.99)
+  expect_length(common_hit, 1)
+  study_row <- summary_stats_study(
+    gwas,
+    study_name = "unit-summary-stats-rare-p",
+    variant_type = variant_types$rare_wgs,
+    p_value_threshold = 1.5e-4
+  )
+
+  result <- run_summary_stats(study_row)
+  expect_step_succeeded(result, extracted_output_file(study_row))
+
+  extraction <- read_tsv(read_extracted_snps(study_row)$file)
+  # the rare 1e-5 and 1e-9 variants are kept; the rare 1e-3 and the common 1e-5 variants are dropped
+  expect_setequal(extraction$BP, gwas$BP[rare_rows[c(2, 5)]])
+  expect_false(gwas$BP[rare_rows[1]] %in% extraction$BP)
+  expect_false(gwas$BP[common_hit] %in% extraction$BP)
+})
+
+test_that("extract summary_stats: the rare half of a GWAS without EAF is an empty extraction", {
+  local_block()
+  for (eaf in c("missing", "all_na")) {
+    gwas <- rare_summary_stats_gwas()
+    column_names <- standard_column_names
+    if (eaf == "missing") {
+      gwas <- dplyr::select(gwas, -EAF)
+      column_names <- '{"CHR":"CHR","BP":"BP","EA":"EA","OA":"OA","P":"P","BETA":"BETA","SE":"SE"}'
+    } else {
+      gwas$EAF <- NA
+    }
+    study_row <- summary_stats_study(
+      gwas,
+      study_name = paste0("unit-rare-eaf-", gsub("_", "-", eaf)),
+      column_names = column_names,
+      variant_type = variant_types$rare_wgs
+    )
+
+    result <- run_summary_stats(study_row)
+    expect_step_succeeded(result, extracted_output_file(study_row))
+    expect_lt(file.size(extracted_output_file(study_row)), 70)
+    expect_true(any(grepl("no EAF", result$output)), info = eaf)
+  }
+})
+
+test_that("extract summary_stats: a worker upload's rare half is read from rare/study_metadata.json", {
+  local_block()
+  guid <- "unit-worker-rare-guid"
+  worker_dir <- file.path(gwas_upload_dir, "gwas_upload", guid)
+  rare_dir <- file.path(worker_dir, "rare")
+  unlink(worker_dir, recursive = TRUE)
+  dir.create(rare_dir, recursive = TRUE)
+  withr::defer(unlink(worker_dir, recursive = TRUE))
+
+  gwas_file <- file.path(worker_dir, "upload.tsv.gz")
+  vroom::vroom_write(rare_summary_stats_gwas(), gwas_file)
+  jsonlite::write_json(list(
+    guid = guid, study_name = paste0(guid, "-rare"), variant_type = variant_types$rare_wgs,
+    file_location = gwas_file, ancestry = "EUR", sample_size = fixture_sample_size, category = "continuous",
+    file_type = "csv", reference_build = "GRCh38", p_value_threshold = 1.5e-4,
+    column_names = jsonlite::fromJSON(standard_column_names)
+  ), file.path(rare_dir, "study_metadata.json"), auto_unbox = TRUE)
+
+  result <- run_step("extract_regions_from_summary_stats.R", "--worker_guid", guid, "--rare_half")
+  expect_step_succeeded(result, file.path(rare_dir, "extracted_snps.tsv"))
+  rare_extracted_snps <- read_tsv(file.path(rare_dir, "extracted_snps.tsv"))
+  expect_equal(rare_extracted_snps$ld_block, second_block)
+  expect_true(all(grepl(paste0(guid, "/rare/+extracted/"), rare_extracted_snps$file)))
+  expect_false(file.exists(file.path(worker_dir, "extracted_snps.tsv")))
+})
+
 test_that("extract summary_stats: a SNP on the boundary of two LD blocks is extracted into the block it starts", {
   local_block()
   gwas <- summary_stats_gwas()
@@ -335,6 +442,96 @@ test_that("extract summary_stats: an unsupported reference build gives a clear e
   study_row <- summary_stats_study(summary_stats_gwas(), reference_build = "GRCh36")
   result <- run_summary_stats(study_row)
   expect_step_failed(result, extracted_output_file(study_row), "liftOver combination of GRCh36 GRCh38 not recocognised")
+})
+
+# ogquery ----------------------------------------------------------------------------------------------------------
+
+ogs_00011_release <- "/local-scratch/data/opengwas/opengwasdb/stores/ogs-00011/store.opengwasdb"
+
+ogquery_study <- function(analysis_id = "trait_a", study_name = "unit-ogquery", release = ogquery_test_release, ...) {
+  return(studies_to_process_row(study_name, data_formats$ogquery, paste0(release, "#", analysis_id), ...))
+}
+
+run_ogquery <- function(study_row, ...) {
+  write_studies_to_process(study_row)
+  return(run_extraction("extract_regions_from_ogquery.R", study_row, ...))
+}
+
+read_ogquery_analysis <- function(release, analysis_id) {
+  out_file <- file.path(input_dir(), paste0(analysis_id, ".tsv.gz"))
+  output <- withr::with_dir(pipeline_steps_dir, suppressWarnings(system2(
+    ogquery_python,
+    c("read_ogquery_analysis.py", "--release", release, "--analysis", analysis_id, "--out", out_file),
+    stdout = TRUE,
+    stderr = TRUE
+  )))
+  status <- attr(output, "status")
+  return(list(status = ifelse(is.null(status), 0, status), output = output, file = out_file))
+}
+
+test_that("extract ogquery: an analysis is read from the release, extracted like summary_stats, then removed", {
+  local_block()
+  study_row <- ogquery_study()
+
+  result <- run_ogquery(study_row)
+  expect_step_succeeded(result, extracted_output_file(study_row))
+
+  extracted_snps <- read_extracted_snps(study_row)
+  expect_equal(extracted_snps$ld_block, fixture_block)
+  expect_true(extracted_snps$passes_p_value_threshold)
+  expect_equal(extracted_snps$log_p, -log10(1.24419e-15), tolerance = 1e-4)
+  expect_extractions_inside_blocks(extracted_snps)
+  expect_equal(nrow(read_tsv(extracted_snps$file)), 384)
+  expect_true(file.exists(file.path(study_row$extracted_location, "svgs/full.zip")))
+  expect_false(file.exists(file.path(study_row$extracted_location, "gwas/ogquery_analysis.tsv")))
+})
+
+test_that("extract ogquery: the rare half of an analysis without rare variants is an empty extraction", {
+  local_block()
+  study_row <- ogquery_study(study_name = "unit-ogquery-rare", variant_type = variant_types$rare_wgs)
+
+  result <- run_ogquery(study_row)
+  expect_step_succeeded(result, extracted_output_file(study_row))
+  expect_equal(nrow(read_extracted_snps(study_row)), 0)
+  expect_false(file.exists(file.path(study_row$extracted_location, "svgs/full.zip")))
+})
+
+test_that("extract ogquery: an analysis that is not in the release fails with a clear error", {
+  local_block()
+  study_row <- ogquery_study(analysis_id = "not_an_analysis")
+
+  result <- run_ogquery(study_row)
+  expect_step_failed(result, extracted_output_file(study_row), "not_an_analysis is not in")
+})
+
+test_that("read_ogquery_analysis.py: writes the observed associations with standard columns (format 0.3.0)", {
+  local_block()
+  result <- read_ogquery_analysis(ogquery_test_release, "trait_a")
+  expect_equal(result$status, 0, info = paste(result$output, collapse = "\n"))
+
+  gwas <- read_tsv(result$file, col_types = vroom::cols(CHR = "c"))
+  expect_equal(colnames(gwas), c("CHR", "BP", "EA", "OA", "BETA", "SE", "P", "EAF"))
+  expect_equal(nrow(gwas), 400)
+  expect_equal(gwas$BP[1:2], c(1000, 2000))
+  expect_equal(gwas$EA[1], "A")
+  expect_equal(gwas$OA[1], "G")
+  expect_equal(gwas$P, 2 * pnorm(-abs(gwas$BETA / gwas$SE)), tolerance = 1e-3)
+})
+
+test_that("read_ogquery_analysis.py: reads a format 0.4.0 release (ogs-00011), with ALT as the effect allele", {
+  skip_if_not(dir.exists(ogs_00011_release), "the ogs-00011 Store Release is not on this machine")
+  local_block()
+  # Metabolic syndrome (Park 2024), 2.26M variants: about a minute to read
+  result <- read_ogquery_analysis(ogs_00011_release, "GCST90444487")
+  expect_equal(result$status, 0, info = paste(result$output, collapse = "\n"))
+
+  gwas <- read_tsv(result$file, col_types = vroom::cols(CHR = "c"))
+  # ogs-00011 has no per association sample size, so there is no N column and GP map uses the study's sample_size
+  expect_equal(colnames(gwas), c("CHR", "BP", "EA", "OA", "BETA", "SE", "P", "EAF"))
+  expect_equal(nrow(gwas), 2261299)
+  expect_true(all(gwas$CHR %in% c(1:22, "X")))
+  expect_true(all(gwas$EAF > 0 & gwas$EAF < 1, na.rm = TRUE))
+  expect_equal(gwas$P, pmax(2 * pnorm(-abs(gwas$BETA / gwas$SE)), 1e-300), tolerance = 1e-2)
 })
 
 # organise ---------------------------------------------------------------------------------------------------------

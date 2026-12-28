@@ -6,12 +6,16 @@ ld_block_of_interest <- "EUR/1/101384499-103762931"
 study_to_compare <- "22d5cdd8-ac0b-bb58-d2c3-c342ac8ec78b"
 
 setup({
-  real_ld_block_data_dir <- sub("/test/e2e/", "/", ld_block_data_dir)
-  existing_finemapped_studies <- glue::glue("{ld_block_of_interest}/finemapped_studies.tsv")
+  # A frozen copy of the main pipeline's studies near the upload's signal
+  existing_finemapped_studies <- glue::glue("{data_dir}/input_studies/worker_existing_studies/finemapped_studies.tsv")
+  if (!file.exists(existing_finemapped_studies)) {
+    stop("Missing ", existing_finemapped_studies, ", build it with tests/generate_worker_fixture.R")
+  }
   dir.create(glue::glue("{ld_block_data_dir}/{ld_block_of_interest}"), recursive = TRUE, showWarnings = FALSE)
   file.copy(
-    glue::glue("{real_ld_block_data_dir}/{existing_finemapped_studies}"),
-    glue::glue("{ld_block_data_dir}/{ld_block_of_interest}/finemapped_studies.tsv")
+    existing_finemapped_studies,
+    glue::glue("{ld_block_data_dir}/{ld_block_of_interest}/finemapped_studies.tsv"),
+    overwrite = TRUE
   )
   if (dir.exists(glue::glue("{data_dir}/gwas_upload"))) {
     unlink(glue::glue("{data_dir}/gwas_upload"), recursive = TRUE)
@@ -68,6 +72,29 @@ test_that("Pipeline worker runs for TSV file", {
       expect_true(nrow(results) > 0, info = glue::glue("Results file should have rows: {file}"))
     }
   }
+
+  # the upload has EAF, so its rare half is extracted and labelled as its own study
+  worker_extracted_studies <- list.files(
+    ld_block_data_dir,
+    pattern = "^extracted_studies.tsv$",
+    recursive = TRUE,
+    full.names = TRUE
+  ) |>
+    lapply(function(file) vroom::vroom(file, show_col_types = FALSE, col_types = vroom::cols(.default = "c"))) |>
+    dplyr::bind_rows()
+  rare_half <- paste0(gwas_info$metadata$guid, "-rare")
+  expect_true(rare_half %in% worker_extracted_studies$study, info = "The upload's rare half should be extracted")
+  expect_true(
+    all(worker_extracted_studies$variant_type[worker_extracted_studies$study == rare_half] == variant_types$rare_wgs)
+  )
+  expect_true(
+    all(worker_extracted_studies$study %in% c(gwas_info$metadata$guid, rare_half)),
+    info = "Every worker extraction should be labelled with the upload's common or rare half"
+  )
+  expect_true(
+    file.exists(glue::glue("{extracted_study_dir}/compiled_rare_results.tsv")),
+    info = "Compiled rare results file should exist"
+  )
 
   compiled_coloc_pairwise_results <- vroom::vroom(
     glue::glue("{extracted_study_dir}/compiled_coloc_pairwise_results.tsv"),

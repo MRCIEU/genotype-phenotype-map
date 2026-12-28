@@ -23,6 +23,12 @@ parser <- argparser::add_argument(
   type = "character",
   default = NA
 )
+parser <- argparser::add_argument(
+  parser,
+  "--rare_half",
+  help = "Worker only: extract the upload's rare half, described by rare/study_metadata.json",
+  flag = TRUE
+)
 
 args <- argparser::parse_args(parser)
 is_worker <- !is.na(args$worker_guid)
@@ -30,6 +36,9 @@ is_worker <- !is.na(args$worker_guid)
 main <- function() {
   if (is_worker) {
     update_directories_for_worker(args$worker_guid)
+    if (args$rare_half) {
+      extracted_study_dir <<- glue::glue("{extracted_study_dir}rare/")
+    }
     study_metadata <- jsonlite::fromJSON(glue::glue("{extracted_study_dir}/study_metadata.json"))
     if (is.null(study_metadata$study_name) || is.na(study_metadata$study_name)) {
       study_metadata$study_name <- ifelse(
@@ -85,76 +94,6 @@ main <- function() {
     extract_all_blocks = !is_worker && isTRUE(as.logical(study_metadata$extract_all_ld_blocks))
   )
   return(invisible(NULL))
-}
-
-build_study_metadata_from_studies_to_process <- function(study) {
-  column_names <- list()
-  if (!is.null(study$column_names) && !is.na(study$column_names) && nchar(study$column_names) > 0) {
-    column_names <- jsonlite::fromJSON(study$column_names)
-  }
-
-  file_type <- study$file_type
-  if (is.null(file_type) || is.na(file_type) || file_type == "") {
-    file_type <- extraction_file_types$csv
-  }
-
-  return(list(
-    study_name = study$study_name,
-    file_location = study$study_location,
-    ancestry = study$ancestry,
-    sample_size = study$sample_size,
-    category = study$category,
-    file_type = file_type,
-    reference_build = study$reference_build,
-    p_value_threshold = study$p_value_threshold,
-    data_type = study$data_type,
-    variant_type = study$variant_type,
-    extract_all_ld_blocks = study$extract_all_ld_blocks,
-    column_names = column_names
-  ))
-}
-
-extract_summary_stats_regions <- function(
-  study_metadata,
-  ld_blocks,
-  p_value_threshold,
-  extracted_output_file,
-  create_full_svgs = FALSE,
-  extract_all_blocks = FALSE
-) {
-  if (study_metadata$file_type == extraction_file_types$vcf) {
-    stop("VCF support not yet implemented")
-  } else if (study_metadata$file_type == extraction_file_types$csv) {
-    gwas <- vroom::vroom(study_metadata$file_location, show_col_types = F)
-    study_metadata$column_names <- Filter(
-      \(column) !is.null(column) && !is.na(column),
-      study_metadata$column_names
-    )
-    gwas <- change_column_names(gwas, study_metadata$column_names)
-    gwas <- standardise_columns(gwas)
-
-    start_time <- Sys.time()
-    if (study_metadata$reference_build != reference_builds$GRCh38) {
-      gwas <- convert_dataframe_reference_build(gwas, study_metadata$reference_build)
-    }
-    time_taken <- diff_time_taken(start_time)
-    message(glue::glue("Time taken to convert reference build: {time_taken}"))
-
-    if (create_full_svgs) {
-      source("svg_helpers.R")
-      gwas_for_svg <- dplyr::mutate(gwas, LP = -log10(P))
-      create_svgs_from_gwas(study_metadata, gwas_for_svg)
-    }
-
-    extracted_regions <- split_into_regions(gwas, ld_blocks, study_metadata, p_value_threshold, extract_all_blocks)
-    vroom::vroom_write(extracted_regions, extracted_output_file)
-    return(invisible(NULL))
-  } else {
-    stop(paste(c(
-      "Error: file type", study_metadata$file_type, "not recocognised.",
-      "File types must be one of:", extraction_file_types
-    ), collapse = " "))
-  }
 }
 
 invisible(main())

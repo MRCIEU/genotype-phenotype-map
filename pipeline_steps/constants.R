@@ -23,16 +23,6 @@ minimum_extraction_size_for_sparse_coverage <- 4
 
 posterior_prob_h4_threshold <- 0.8
 posterior_prob_threshold_minimum <- 0.5
-target_global_bfdr <- 0.05
-
-global_bfdr_file_path <- function(block_list_path = NA) {
-  block_list_name <- get_block_list_name(block_list_path)
-  if (!is.null(block_list_name)) {
-    return(glue::glue("{data_dir}pipeline_metadata/global_bfdr_{block_list_name}.tsv"))
-  }
-  return(glue::glue("{data_dir}pipeline_metadata/global_bfdr.tsv"))
-}
-
 
 gpm_website_data <- list(
   url = "https://gpmap.opengwas.io",
@@ -157,7 +147,9 @@ cell_types <- c(
   "Treg Naive"
 )
 study_categories <- list(continuous = "continuous", categorical = "categorical")
-data_formats <- list(opengwas = "opengwas", besd = "besd", tsv = "tsv", summary_stats = "summary_stats")
+data_formats <- list(
+  opengwas = "opengwas", besd = "besd", tsv = "tsv", summary_stats = "summary_stats", ogquery = "ogquery"
+)
 cis_trans <- list(cis_only = "cis", trans_only = "trans", cis_trans = "cis_trans")
 variant_types <- list(common = "common", rare_exome = "rare_exome", rare_wgs = "rare_wgs")
 ancestry_map <- list(EUR = "European", EAS = "East Asian", AFR = "African", SAS = "South Asian")
@@ -172,6 +164,10 @@ available_liftover_conversions <- list(
 extraction_file_types <- list(vcf = "vcf", csv = "csv")
 coverage_types <- list(dense = "dense", sparse = "sparse")
 metadata_types <- list(json = "json", tsv = "tsv", csv = "csv")
+
+# ogquery reads OpenGWAS Store Releases, in the image's Python venv; these are the store formats it is known to read
+ogquery_python <- "/opt/venv/bin/python"
+ogquery_format_versions <- c("0.3.0", "0.4.0")
 
 # Standardised GWAS column names that can be remapped in summary_stats metadata.csv
 summary_stats_column_map_fields <- c(
@@ -338,6 +334,7 @@ ld_block_file_basenames <- function(block_list = NA) {
     igraph_clustered = glue::glue("igraph_clustered_results{block_list_suffix}.rds"),
     compare_rare_results = "compare_rare_results.tsv",
     compare_rare_cached = "compare_rare_cached_studies.tsv",
+    rare_significant_variants = "rare_significant_variants.tsv.gz",
     standardisation_complete = "standardisation_complete",
     imputation_complete = "imputation_complete",
     finemapping_complete = "finemapping_complete",
@@ -378,6 +375,7 @@ ld_block_file_paths <- function(ld_block = NULL, block_list = NA, ld_block_data 
     igraph_clustered = file.path(ld_block_data, names$igraph_clustered),
     compare_rare_results = file.path(ld_block_data, names$compare_rare_results),
     compare_rare_cached = file.path(ld_block_data, names$compare_rare_cached),
+    rare_significant_variants = file.path(ld_block_data, names$rare_significant_variants),
     standardisation_complete = file.path(ld_block_data, names$standardisation_complete),
     imputation_complete = file.path(ld_block_data, names$imputation_complete),
     finemapping_complete = file.path(ld_block_data, names$finemapping_complete),
@@ -414,11 +412,10 @@ gwas_upload_ld_block_file_paths <- function(guid, ld_block, block_list = NA) {
   ))
 }
 
-pipeline_metadata_file_paths <- function(block_list = NA) {
+pipeline_metadata_file_paths <- function() {
   return(list(
     studies_to_process = glue::glue("{pipeline_metadata_dir}studies_to_process.tsv"),
-    updated_ld_blocks = glue::glue("{pipeline_metadata_dir}updated_ld_blocks_to_colocalise.tsv"),
-    global_bfdr = global_bfdr_file_path(block_list)
+    updated_ld_blocks = glue::glue("{pipeline_metadata_dir}updated_ld_blocks_to_colocalise.tsv")
   ))
 }
 
@@ -509,28 +506,26 @@ replace_except_first_two_dashes <- function(x) {
 }
 
 is_study_blocked <- function(block_list, study_name, cis_trans) {
+  blocked <- rep(FALSE, length(study_name))
   if (is.null(block_list) || nrow(block_list) == 0) {
-    return(rep(FALSE, length(study_name)))
+    return(blocked)
   }
+  cis_trans <- if (is.null(cis_trans)) rep(NA_character_, length(study_name)) else as.character(cis_trans)
 
-  return(vapply(seq_along(study_name), function(i) {
-    s <- study_name[i]
-    c <- cis_trans[i]
-
-    return(any(vapply(seq_len(nrow(block_list)), function(j) {
-      pattern <- block_list[["id_pattern"]][j]
-      pattern_regex <- gsub("\\.", "\\\\.", gsub("\\*", ".*", pattern))
-
-      if (!grepl(pattern_regex, s)) {
-        return(FALSE)
-      }
-      block_cis <- block_list[["cis_trans"]][j]
-      if (is.na(block_cis) || identical(block_cis, "NA") || trimws(as.character(block_cis)) == "") {
-        return(TRUE)
-      }
-      return(identical(as.character(c), as.character(block_cis)))
-    }, logical(1))))
-  }, logical(1)))
+  # one vectorised grepl per block list row over the distinct names: block lists have hundreds of rows and are checked
+  # against millions of coloc pairs that share a few thousand study names
+  unique_names <- unique(study_name)
+  name_index <- match(study_name, unique_names)
+  for (j in seq_len(nrow(block_list))) {
+    pattern_regex <- gsub("\\.", "\\\\.", gsub("\\*", ".*", block_list[["id_pattern"]][j]))
+    matches <- grepl(pattern_regex, unique_names)[name_index]
+    block_cis <- block_list[["cis_trans"]][j]
+    if (!(is.na(block_cis) || identical(block_cis, "NA") || trimws(as.character(block_cis)) == "")) {
+      matches <- matches & !is.na(cis_trans) & cis_trans == as.character(block_cis)
+    }
+    blocked <- blocked | matches
+  }
+  return(blocked)
 }
 
 # default_block_list.csv is used by every main run, so it keeps the unsuffixed file names
@@ -588,12 +583,16 @@ build_gene_name_lookup <- function(gene_annotations) {
   return(tibble::as_tibble(lookup))
 }
 
-# A QTL credible set tagged trans becomes cis when its lead SNP is within this distance of its own gene's body
+# A QTL credible set tagged trans becomes cis when its lead SNP is within this distance of its own gene's body (and,
+# for genome-wide BESD studies, a cis one further away becomes trans)
 cis_max_distance_from_gene <- 1000000
 
 #' Gene body (GRCh38, from gene_info.tsv) for each QTL study, matched on ensg first and then on gene symbol or alias,
 #' the same way create_db_from_results.R assigns studies.gene_id. Methylation and gene-less studies get NA.
-#' @param studies data.frame with study_name and data_type columns, and gene and ensg columns if any study has them
+#' genome_wide_besd is TRUE for BESD studies whose metadata .json has cis_trans = "cis_trans" (deCODE, UKB-PPP): their
+#' cis label covers the whole LD block of the top hit in the +-2Mb SMR window, however far it reaches.
+#' @param studies data.frame with study_name, data_type, data_format and study_location columns, and gene and ensg
+#'   columns if any study has them
 load_study_gene_positions <- function(studies) {
   # only QTLs have a gene, and a batch without BESD studies has no ensg column
   studies <- dplyr::filter(studies, data_type %in% qtl_data_types)
@@ -603,6 +602,12 @@ load_study_gene_positions <- function(studies) {
   if (!"ensg" %in% colnames(studies)) {
     studies <- dplyr::mutate(studies, ensg = NA_character_)
   }
+
+  besd_metadata_files <- unique(paste0(studies$study_location[studies$data_format == data_formats$besd], ".json"))
+  is_genome_wide <- vapply(besd_metadata_files, function(file) {
+    return(file.exists(file) && identical(jsonlite::fromJSON(file)$cis_trans, cis_trans$cis_trans))
+  }, logical(1))
+  genome_wide_besd_files <- besd_metadata_files[is_genome_wide]
 
   gene_info <- vroom::vroom(file.path(variant_annotation_dir, "gene_info.tsv"), show_col_types = FALSE) |>
     dplyr::select(ensembl_id, gene, gene_alias, chr, start, stop)
@@ -626,17 +631,22 @@ load_study_gene_positions <- function(studies) {
       dplyr::select(gene_info, ensembl_id, gene_chr = chr, gene_start = start, gene_stop = stop),
       by = "ensembl_id"
     ) |>
-    dplyr::select(study_name, gene_chr, gene_start, gene_stop)
+    dplyr::mutate(
+      genome_wide_besd = data_format == data_formats$besd & paste0(study_location, ".json") %in% genome_wide_besd_files
+    ) |>
+    dplyr::select(study_name, gene_chr, gene_start, gene_stop, genome_wide_besd)
   return(gene_positions)
 }
 
 #' A trans credible set becomes cis if bp is within cis_max_distance_from_gene of the gene body.
-#' cis labels from the QTL source are kept, however far from the gene. Rows with no current label (non-QTL studies)
-#' or no gene position keep their current label.
-cis_trans_by_gene_distance <- function(current_cis_trans, chr, bp, gene_chr, gene_start, gene_stop) {
+#' cis labels from the QTL source are kept, however far from the gene, except for genome-wide BESD studies, whose cis
+#' credible sets become trans when bp is further than cis_max_distance_from_gene from the gene body. Rows with no
+#' current label (non-QTL studies) or no gene position keep their current label.
+cis_trans_by_gene_distance <- function(current_cis_trans, chr, bp, gene_chr, gene_start, gene_stop, genome_wide_besd) {
   distance_from_gene <- pmax(gene_start - bp, bp - gene_stop, 0)
   is_cis <- as.character(chr) == as.character(gene_chr) & distance_from_gene <= cis_max_distance_from_gene
   new_cis_trans <- ifelse(is_cis, cis_trans$cis_only, cis_trans$trans_only)
-  keep_current <- is.na(current_cis_trans) | current_cis_trans == cis_trans$cis_only | is.na(gene_chr) | is.na(bp)
+  keep_source_cis <- current_cis_trans == cis_trans$cis_only & !dplyr::coalesce(genome_wide_besd, FALSE)
+  keep_current <- is.na(current_cis_trans) | keep_source_cis | is.na(gene_chr) | is.na(bp)
   return(ifelse(keep_current, current_cis_trans, new_cis_trans))
 }

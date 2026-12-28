@@ -278,6 +278,37 @@ sync_upload_server_data <- function() {
 
   files_to_include_from_rsync <- unique(files_to_include_from_rsync)
 
+  message("filtering rare significant variants to annotated SNPs")
+  annotated_snps <- trimws(data.table::fread(vep_annotation_file, select = "snp", showProgress = FALSE)$snp)
+  rare_significant_variants_files <- list.files(
+    ld_block_data_dir,
+    pattern = "rare_significant_variants.tsv.gz$",
+    full.names = TRUE,
+    recursive = TRUE
+  )
+  block_regexes <- NULL
+  if (is.character(args$block_list) && length(args$block_list) > 0 && file.exists(args$block_list[1])) {
+    block_regexes <- vroom::vroom(args$block_list, show_col_types = F)$study_regex
+  }
+
+  for (file in rare_significant_variants_files) {
+    rare_significant_variants <- vroom::vroom(
+      file,
+      show_col_types = F,
+      delim = "\t",
+      col_types = vroom::cols(GENE = "c")
+    ) |>
+      dplyr::filter(SNP %in% annotated_snps)
+    if (!is.null(block_regexes)) {
+      block_exclude <- grepl(paste(block_regexes, collapse = "|"), rare_significant_variants$study)
+      rare_significant_variants <- dplyr::filter(rare_significant_variants, !block_exclude)
+    }
+
+    rsync_file <- gsub(ld_block_data_dir, ld_blocks_rsync_dir, file)
+    dir.create(dirname(rsync_file), recursive = TRUE, showWarnings = FALSE)
+    vroom::vroom_write(rare_significant_variants, rsync_file)
+  }
+
   message("rsyncing ld_blocks to oracle server")
   old_wd <- getwd()
   setwd(ld_blocks_rsync_dir)

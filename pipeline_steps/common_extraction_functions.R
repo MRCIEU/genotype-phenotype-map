@@ -249,6 +249,36 @@ change_column_names <- function(gwas, columns = list(), remove_extra_columns = F
   return(gwas)
 }
 
+# Rare variant EAF bounds. Lower bound: 10 expected observations of the minor allele in 431,000 Europeans
+# (approx n UKB)
+rare_eaf_min_threshold <- 0.000012
+rare_eaf_max_threshold <- 0.01
+
+#' filter_rare_variants: keeps autosomal variants whose minor allele frequency is within the rare EAF bounds.
+#'   With p_value_threshold, it also keeps only those with P <= p_value_threshold (the rare half of a summary
+#'   stats GWAS). The rare tsv sources pass none: their files were filtered when they were pulled.
+filter_rare_variants <- function(gwas, p_value_threshold = NULL) {
+  study_cols <- colnames(gwas)
+
+  if (!all(c("CHR", "P", "EAF") %in% study_cols)) {
+    stop("Missing CHR, P or EAF column")
+  }
+
+  gwas_filt <- gwas |>
+    dplyr::filter(
+      CHR %in% seq(1, 22),
+      (
+        (EAF <= rare_eaf_max_threshold & EAF >= rare_eaf_min_threshold) |
+          (1 - EAF <= rare_eaf_max_threshold & 1 - EAF >= rare_eaf_min_threshold)
+      )
+    ) |>
+    dplyr::arrange(CHR, BP)
+  if (!is.null(p_value_threshold) && !is.na(p_value_threshold)) {
+    gwas_filt <- dplyr::filter(gwas_filt, !is.na(P) & P <= p_value_threshold)
+  }
+  return(gwas_filt)
+}
+
 split_into_regions <- function(gwas, ld_blocks, study_metadata, p_value_threshold, extract_all_blocks = FALSE) {
   ld_blocks_prepared <- ld_blocks |>
     dplyr::mutate(
@@ -273,6 +303,7 @@ split_into_regions <- function(gwas, ld_blocks, study_metadata, p_value_threshol
     type = "within",
     nomatch = NULL
   )
+  rm(gwas)
   gwas_with_blocks <- gwas_with_blocks[!is.na(ld_block) & BP < stop]
   gwas_with_blocks[, `:=`(start = NULL, end = NULL)]
   gwas_with_blocks <- tibble::as_tibble(gwas_with_blocks) |>
@@ -280,6 +311,9 @@ split_into_regions <- function(gwas, ld_blocks, study_metadata, p_value_threshol
   gwas_split <- split(gwas_with_blocks, gwas_with_blocks$ld_block)
   # with extract_all_blocks every LD block is extracted, but only if at least one passes the p value threshold
   keep_all_blocks <- extract_all_blocks && any(gwas_with_blocks$P <= p_value_threshold, na.rm = TRUE)
+  # only gwas_split is used from here, so the full table is freed before forking, to keep peak memory down
+  rm(gwas_with_blocks)
+  gc()
 
   extracted_regions <- parallel::mclapply(gwas_split, mc.cores = 10, function(snps_in_block) {
     top_hit <- dplyr::arrange(snps_in_block, P) |>
@@ -343,4 +377,96 @@ convert_or_to_beta <- function(gwas) {
   gwas$SE <- (log(gwas$OR_LB) - gwas$BETA) / -z_score
 
   return(gwas)
+}
+
+build_study_metadata_from_studies_to_process <- function(study) {
+  column_names <- list()
+  if (!is.null(study$column_names) && !is.na(study$column_names) && nchar(study$column_names) > 0) {
+    column_names <- jsonlite::fromJSON(study$column_names)
+  }
+
+  file_type <- study$file_type
+  if (is.null(file_type) || is.na(file_type) || file_type == "") {
+    file_type <- extraction_file_types$csv
+  }
+
+  return(list(
+    study_name = study$study_name,
+    file_location = study$study_location,
+    ancestry = study$ancestry,
+    sample_size = study$sample_size,
+    category = study$category,
+    file_type = file_type,
+    reference_build = study$reference_build,
+    p_value_threshold = study$p_value_threshold,
+    data_type = study$data_type,
+    variant_type = study$variant_type,
+    extract_all_ld_blocks = study$extract_all_ld_blocks,
+    column_names = column_names
+  ))
+}
+
+extract_summary_stats_regions <- function(
+  study_metadata,
+  ld_blocks,
+  p_value_threshold,
+  extracted_output_file,
+  create_full_svgs = FALSE,
+  extract_all_blocks = FALSE
+) {
+  if (study_metadata$file_type == extraction_file_types$vcf) {
+    stop("VCF support not yet implemented")
+  } else if (study_metadata$file_type == extraction_file_types$csv) {
+    gwas <- vroom::vroom(study_metadata$file_location, show_col_types = F)
+    study_metadata$column_names <- Filter(
+      \(column) !is.null(column) && !is.na(column),
+      study_metadata$column_names
+    )
+    gwas <- change_column_names(gwas, study_metadata$column_names)
+    gwas <- standardise_columns(gwas)
+
+    start_time <- Sys.time()
+    if (study_metadata$reference_build != reference_builds$GRCh38) {
+      gwas <- convert_dataframe_reference_build(gwas, study_metadata$reference_build)
+    }
+    time_taken <- diff_time_taken(start_time)
+    message(glue::glue("Time taken to convert reference build: {time_taken}"))
+
+    # The rare half of a GWAS ({name}-rare) keeps only its rare variants at P <= p_value_threshold, and has no SVGs
+    # or full extractions
+    is_rare_study <- !is.null(study_metadata$variant_type) && !is.na(study_metadata$variant_type) &&
+      study_metadata$variant_type != variant_types$common
+    if (is_rare_study) {
+      if (!"EAF" %in% colnames(gwas) || all(is.na(gwas$EAF))) {
+        message(glue::glue("{study_metadata$study_name}: no EAF, so no rare variants can be extracted"))
+        vroom::vroom_write(data.frame(), extracted_output_file)
+        return(invisible(NULL))
+      }
+      gwas <- filter_rare_variants(gwas, p_value_threshold)
+      if (nrow(gwas) == 0) {
+        message(glue::glue("{study_metadata$study_name}: no rare variants at P <= {p_value_threshold} to extract"))
+        vroom::vroom_write(data.frame(), extracted_output_file)
+        return(invisible(NULL))
+      }
+      create_full_svgs <- FALSE
+      extract_all_blocks <- FALSE
+    }
+
+    if (create_full_svgs) {
+      source("svg_helpers.R")
+      # the SVGs only use CHR, BP and LP, so the copies made while plotting a ~100M row GWAS stay small
+      gwas_for_svg <- dplyr::transmute(gwas, CHR, BP, LP = -log10(P))
+      create_svgs_from_gwas(study_metadata, gwas_for_svg)
+      rm(gwas_for_svg)
+    }
+
+    extracted_regions <- split_into_regions(gwas, ld_blocks, study_metadata, p_value_threshold, extract_all_blocks)
+    vroom::vroom_write(extracted_regions, extracted_output_file)
+    return(invisible(NULL))
+  } else {
+    stop(paste(c(
+      "Error: file type", study_metadata$file_type, "not recocognised.",
+      "File types must be one of:", extraction_file_types
+    ), collapse = " "))
+  }
 }

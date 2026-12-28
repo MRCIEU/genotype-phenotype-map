@@ -230,7 +230,7 @@ resolve_ids_for_table <- function(table, existing_ids = NULL, join_by) {
   return(table)
 }
 
-#' Load study_sources rows from summary_stats metadata.csv files.
+#' Load study_sources rows from summary_stats and ogquery metadata.csv files.
 #' Keeps per-file citations out of studies_processed; only used when building the DB.
 load_summary_stats_study_sources <- function() {
   study_list_file <- if (!is.na(TEST_RUN)) {
@@ -243,7 +243,10 @@ load_summary_stats_study_sources <- function() {
   }
 
   study_list <- vroom::vroom(study_list_file, show_col_types = F)
-  summary_stats_entries <- dplyr::filter(study_list, data_format == data_formats$summary_stats)
+  summary_stats_entries <- dplyr::filter(
+    study_list,
+    data_format %in% c(data_formats$summary_stats, data_formats$ogquery)
+  )
   if (nrow(summary_stats_entries) == 0) {
     return(data.frame(source = character(), name = character(), url = character(), doi = character()))
   }
@@ -282,7 +285,7 @@ load_summary_stats_study_sources <- function() {
 
 load_data_for_studies_db <- function(studies_db, studies_conn) {
   static_sources <- vroom::vroom(file.path("data/study_sources.csv"), show_col_types = F)
-  # study_list.csv names every summary_stats metadata.csv, so only add the sources of studies in this release
+  # study_list.csv names every metadata.csv, so only add the sources of studies in this release
   released_sources <- vroom::vroom(
     file.path(args$results_dir, "studies_processed.tsv.gz"),
     show_col_types = F,
@@ -354,19 +357,16 @@ load_data_for_studies_db <- function(studies_db, studies_conn) {
       gene = dplyr::if_else(data_type == data_types$methylation, NA_character_, gene)
     ) |>
     dplyr::rename(variable_type = category) |>
-    dplyr::filter(
-      study_name %in% studies_db$study_extractions$data$study &
-        trait %in% studies_db$study_extractions$data$study
-    ) |>
+    dplyr::filter(study_name %in% studies_db$study_extractions$data$study) |>
     resolve_ids_for_table(studies_db$studies$existing_ids, studies_db$studies$persist_id_from)
 
 
-  # Remove the traits that don't have any study extractions
+  # Keep the traits of the kept studies. A trait's owner ({name} for {name}-rare) needs no extractions of its own
   studies_db$traits$data <- vroom::vroom(
     file.path(args$results_dir, "traits_processed.tsv.gz"),
     show_col_types = F
   ) |>
-    dplyr::filter(study_name %in% studies_db$studies$data$study_name) |>
+    dplyr::filter(study_name %in% studies_db$studies$data$trait) |>
     dplyr::rename(trait_name = trait, pipeline_id = study_name, trait_category = category) |>
     resolve_ids_for_table(studies_db$traits$existing_ids, studies_db$traits$persist_id_from) |>
     dplyr::select(get_table_column_names(studies_db$traits))
@@ -957,7 +957,7 @@ load_data_into_ld_db <- function(ld_conn, studies_db, all_relevant_snps) {
   all_relevant_snps <- all_relevant_snps$association_snps[variant_type == variant_types$common]
   relevant_ld_blocks <- unique(studies_db$study_extractions$data$ld_block)
 
-  ld_data <- parallel::mclapply(relevant_ld_blocks, mc.cores = 25, \(relevant_ld_block) {
+  ld_data <- parallel::mclapply(relevant_ld_blocks, mc.cores = 5, \(relevant_ld_block) {
     gc()
     return(tryCatch(
       {

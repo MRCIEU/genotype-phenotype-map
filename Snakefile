@@ -5,6 +5,8 @@ import pandas as pd
 import subprocess
 import sys
 
+# No f-strings in this file: snakemake 7 rebuilds Python 3.12's f-string tokens with spaces between them, so
+# f'{DIR}file' becomes ' DIR file '. Use str.format or + instead.
 os.chdir('pipeline_steps')
 TEST_RUN = os.getenv('TEST_RUN')
 DATA_DIR = os.getenv('DATA_DIR')
@@ -38,10 +40,17 @@ else:
 
 relevant_ancestries = np.isin(ld_blocks['ancestry'], studies_to_process['ancestry'].unique())
 ld_blocks = ld_blocks[relevant_ancestries]
-ld_blocks = [f'{ld.ancestry}/{ld.chr}/{ld.start}-{ld.stop}' for i, ld in ld_blocks.iterrows()]
+ld_blocks = ['{ld.ancestry}/{ld.chr}/{ld.start}-{ld.stop}'.format(ld=ld) for i, ld in ld_blocks.iterrows()]
 
 extracted_studies = [s["extracted_location"] for i,s in studies_to_process.iterrows()]
 extracted_study_pattern = '{study_location}extracted_snps.tsv'
+
+### MEMORY RESERVATIONS (mem_mb), so the mem_mb cap in config.yaml throttles memory heavy jobs.
+def file_size_mb(path, default_mb):
+    try:
+        return os.path.getsize(path) / 1e6
+    except OSError:
+        return default_mb
 
 standardisation_pattern = LD_BLOCK_DATA_DIR + '{ld_block}/standardisation_complete'
 imputation_pattern = LD_BLOCK_DATA_DIR + '{ld_block}/imputation_complete'
@@ -53,7 +62,7 @@ compare_rare_pattern = LD_BLOCK_DATA_DIR + '{ld_block}/compare_rare_complete'
 ### OUTPUT DATA FILES
 studies_processed_file = RESULTS_DIR + 'latest/studies_processed.tsv.gz'
 traits_processed_file = RESULTS_DIR + 'latest/traits_processed.tsv.gz'
-ld_blocks_to_process = f'{PIPELINE_METADATA}updated_ld_blocks_to_colocalise.tsv'
+ld_blocks_to_process = PIPELINE_METADATA + 'updated_ld_blocks_to_colocalise.tsv'
 
 def _under_version(*parts):
     return os.path.join(version_results_dir, *parts)
@@ -65,6 +74,7 @@ study_extractions = _under_version('study_extractions.tsv.gz')
 new_studies_processed = _under_version('studies_processed.tsv.gz')
 new_traits_processed = _under_version('traits_processed.tsv.gz')
 static_web_files_ready_file = os.path.join(STATIC_WEB_DIR.rstrip(os.sep), 'static_web_files_ready')
+variant_annotation_complete_file = PIPELINE_METADATA + 'variant_annotation_complete'
 
 studies_db_file = _under_version('studies.db')
 associations_full_db_file = _under_version('associations_full.db')
@@ -81,9 +91,9 @@ latest_results_updated_file = _under_version('latest_results_updated')
 backup_done_file = _under_version('backup_done')
 sync_done_file = _under_version('sync_done')
 
-block_list_arg = f' --block_list {shlex.quote(BLOCK_LIST)}' if BLOCK_LIST else ''
+block_list_arg = ' --block_list ' + shlex.quote(BLOCK_LIST) if BLOCK_LIST else ''
 # allow list only cuts the compiled release; per-block steps keep every partner study in view
-allow_list_arg = f' --allow_list {shlex.quote(ALLOW_LIST)}' if ALLOW_LIST else ''
+allow_list_arg = ' --allow_list ' + shlex.quote(ALLOW_LIST) if ALLOW_LIST else ''
 # only the main (current) release updates latest/, which compile_results reads as its base
 latest_results_targets = [latest_results_updated_file] if PIPELINE_VERSION == 'current' else []
 
@@ -112,34 +122,51 @@ rule all:
         static_web_files_ready_file,
         latest_results_targets
 
+def extraction_mem_mb(wildcards, attempt):
+    study_name = list(filter(bool, wildcards.study_location.split('/')))[-1]
+    study = studies_to_process[studies_to_process.study_name == study_name].iloc[0]
+    if study.data_format == 'summary_stats':
+        mem_mb = 6000 + 16 * file_size_mb(study.study_location, 2000)
+    elif study.data_format == 'ogquery':
+        mem_mb = 24000
+    else:
+        mem_mb = 8000
+    return int(mem_mb * attempt)
+
 rule extract_regions_from_studies:
     params: lambda wildcards: list(filter(bool, wildcards.study_location.split("/")))[-1]
     output: extracted_study_pattern
-    threads: 2
+    # averages 3-3.5 CPUs (mclapply(mc.cores = 10) bursts in common_extraction_functions.R and svg_helpers.R)
+    threads: 4
+    resources: mem_mb=extraction_mem_mb
     retries: 1
     run:
         study = studies_to_process[studies_to_process.study_name == str(params)]
-        if (len(study) != 1): raise ValueError(f'More than 1 study found for {str(params)}')
+        if (len(study) != 1): raise ValueError('More than 1 study found for {}'.format(str(params)))
         study = study.iloc[0]
 
         if study.data_format == 'opengwas':
-            command = f'Rscript extract_regions_from_opengwas.R \
+            command = 'Rscript extract_regions_from_opengwas.R \
                 --extracted_study_location {study.extracted_location} \
-                --extracted_output_file {output}'
+                --extracted_output_file {output}'.format(study=study, output=output)
         elif study.data_format == 'besd':
-            command = f'Rscript extract_regions_from_besd.R \
+            command = 'Rscript extract_regions_from_besd.R \
                 --extracted_study_location {study.extracted_location} \
-                --extracted_output_file {output}'
+                --extracted_output_file {output}'.format(study=study, output=output)
         elif study.data_format == 'tsv' and study.variant_type != 'common':
-            command = f'Rscript extract_regions_from_rare_tsv.R \
+            command = 'Rscript extract_regions_from_rare_tsv.R \
                 --extracted_study_location {study.extracted_location} \
-                --extracted_output_file {output}'
+                --extracted_output_file {output}'.format(study=study, output=output)
         elif study.data_format == 'summary_stats':
-            command = f'Rscript extract_regions_from_summary_stats.R \
+            command = 'Rscript extract_regions_from_summary_stats.R \
                 --extracted_study_location {study.extracted_location} \
-                --extracted_output_file {output}'
+                --extracted_output_file {output}'.format(study=study, output=output)
+        elif study.data_format == 'ogquery':
+            command = 'Rscript extract_regions_from_ogquery.R \
+                --extracted_study_location {study.extracted_location} \
+                --extracted_output_file {output}'.format(study=study, output=output)
         else:
-            raise ValueError(f'Cant ingest unknown data format: {study.data_format}')
+            raise ValueError('Cant ingest unknown data format: {}'.format(study.data_format))
 
         subprocess.run(command, shell=True)
 
@@ -147,17 +174,19 @@ rule organise_extracted_studies_into_ld_blocks:
     input: expand(extracted_study_pattern, study_location=extracted_studies)
     output: temporary(ld_blocks_to_process)
     threads: 1
+    resources: mem_mb=16000
     shell:
         """
         Rscript organise_extracted_regions_into_ld_blocks.R --output_file {output}
         """
 
 rule standardise_rule:
-    name: f'standardise_per_ld_block'
+    name: 'standardise_per_ld_block'
     input: ld_blocks_to_process
     output: temporary(standardisation_pattern)
     retries: 1
     threads: 1
+    resources: mem_mb=lambda wildcards, attempt: 4000 * attempt
     params:
         ld_dir=lambda wildcards, output: os.path.dirname(output[0])
     run:
@@ -165,22 +194,33 @@ rule standardise_rule:
         skip_block = len(ld_blocks[ld_blocks.data_dir == params.ld_dir]) == 0
 
         if skip_block:
-            command = f"mkdir -p $(dirname {output}) && touch {output}"
+            command = "mkdir -p $(dirname {output}) && touch {output}".format(output=output)
         else:
             ld_block = params.ld_dir.replace(LD_BLOCK_DATA_DIR, '')
-            command = f"Rscript standardise_studies_in_ld_block.R \
+            command = "Rscript standardise_studies_in_ld_block.R \
                 --ld_block {ld_block} \
                 --completed_output_file {output} \
-                {block_list_arg}"
+                {block_list_arg}".format(ld_block=ld_block, output=output, block_list_arg=block_list_arg)
         subprocess.run(command, shell=True)
 
+
+LD_REFERENCE_PANEL_DIR = DATA_DIR + 'ld_reference_panel_hg38/'
+
+def ld_matrix_mb(wildcards):
+    return file_size_mb(LD_REFERENCE_PANEL_DIR + wildcards.ld_block + '.unphased.vcor1.gz', 500)
+
+def impute_mem_mb(wildcards, attempt):
+    return int((1000 + 6 * ld_matrix_mb(wildcards)) * attempt)
 
 rule:
     name: 'impute_per_ld_block'
     input: standardisation_pattern
     output: temporary(imputation_pattern)
     retries: 1
-    threads: 5
+    # single threaded R: MKL threads made no difference to imputation or susie (measured)
+    threads: 1
+    resources: mem_mb=impute_mem_mb
+    priority: 10
     params:
         ld_dir=lambda wildcards, output: os.path.dirname(output[0])
     run:
@@ -188,21 +228,26 @@ rule:
         skip_block = len(ld_blocks[ld_blocks.data_dir == params.ld_dir]) == 0
 
         if skip_block:
-            command = f"mkdir -p $(dirname {output}) && touch {output}"
+            command = "mkdir -p $(dirname {output}) && touch {output}".format(output=output)
         else:
             ld_block = params.ld_dir.replace(LD_BLOCK_DATA_DIR, '')
-            command = f"Rscript impute_studies_in_ld_block.R \
+            command = "Rscript impute_studies_in_ld_block.R \
                 --ld_block {ld_block} \
                 --completed_output_file {output} \
-                {block_list_arg}"
+                {block_list_arg}".format(ld_block=ld_block, output=output, block_list_arg=block_list_arg)
         subprocess.run(command, shell=True)
 
+def finemap_mem_mb(wildcards, attempt):
+    return int((2000 + 19 * ld_matrix_mb(wildcards)) * attempt)
+
 rule finemap_rule:
-    name: f'finemap_per_ld_block'
+    name: 'finemap_per_ld_block'
     input: imputation_pattern 
     output: temporary(finemapping_pattern)
     retries: 1
-    threads: 3
+    threads: 1
+    resources: mem_mb=finemap_mem_mb
+    priority: 20
     params:
         ld_dir=lambda wildcards, output: os.path.dirname(output[0])
     run:
@@ -210,19 +255,30 @@ rule finemap_rule:
         skip_block = len(ld_blocks[ld_blocks.data_dir == params.ld_dir]) == 0
 
         if skip_block:
-            command = f"mkdir -p $(dirname {output}) && touch {output}"
+            command = "mkdir -p $(dirname {output}) && touch {output}".format(output=output)
         else:
             ld_block = params.ld_dir.replace(LD_BLOCK_DATA_DIR, '')
-            command = f"Rscript finemap_studies_in_ld_block.R \
+            command = "Rscript finemap_studies_in_ld_block.R \
                 --ld_block {ld_block} \
                 --completed_output_file {output} \
-                {block_list_arg}"
+                {block_list_arg}".format(ld_block=ld_block, output=output, block_list_arg=block_list_arg)
         subprocess.run(command, shell=True)
 
+def finemapped_studies_mb(wildcards):
+    return file_size_mb(LD_BLOCK_DATA_DIR + wildcards.ld_block + '/finemapped_studies.tsv', 4) + 0.5
+
+def coloc_results_mb(wildcards):
+    return file_size_mb(LD_BLOCK_DATA_DIR + wildcards.ld_block + '/coloc_pairwise_results.tsv.gz', 100)
+
+def coloc_mem_mb(wildcards, attempt):
+    return int((2000 + 300 * finemapped_studies_mb(wildcards) ** 2 + 20 * coloc_results_mb(wildcards)) * attempt)
+
 rule coloc_rule:
-    name: f'coloc_per_ld_block'
+    name: 'coloc_per_ld_block'
     retries: 2
-    threads: 2
+    threads: 1
+    resources: mem_mb=coloc_mem_mb
+    priority: 30
     input:
         finemap = finemapping_pattern
     output: temporary(coloc_pattern)
@@ -233,36 +289,24 @@ rule coloc_rule:
         skip_block = len(ld_blocks[ld_blocks.data_dir == params.ld_dir]) == 0
 
         if skip_block:
-            command = f"mkdir -p $(dirname {output}) && touch {output}"
+            command = "mkdir -p $(dirname {output}) && touch {output}".format(output=output)
         else:
             ld_block = params.ld_dir.replace(LD_BLOCK_DATA_DIR, '')
-            command = f"Rscript coloc_studies_in_ld_block.R \
+            command = "Rscript coloc_studies_in_ld_block.R \
                 --ld_block {ld_block} \
                 --completed_output_file {output} \
-                {block_list_arg}"
+                {block_list_arg}".format(ld_block=ld_block, output=output, block_list_arg=block_list_arg)
         subprocess.run(command, shell=True)
 
-# rule calculate_global_bfdr:
-#     name: 'calculate_global_bfdr'
-#     input: expand(coloc_pattern, ld_block=ld_blocks)
-#     output:
-#         global_bfdr_tsv=global_bfdr_file,
-#         global_bfdr_complete=temporary(global_bfdr_complete_file)
-#     threads: 1
-#     params:
-#         block_list_arg=block_list_arg,
-#     shell:
-#         """
-#         Rscript calculate_global_bfdr.R \
-#             --output_file {output.global_bfdr_tsv} \
-#             --completed_output_file {output.global_bfdr_complete} \
-#             {params.block_list_arg}
-#         """
+def cluster_mem_mb(wildcards, attempt):
+    return int((2000 + 120 * finemapped_studies_mb(wildcards) ** 2 + 12 * coloc_results_mb(wildcards)) * attempt)
 
 rule clustering_rule:
-    name: f'cluster_per_ld_block'
+    name: 'cluster_per_ld_block'
     retries: 1
-    threads: 2
+    threads: 1
+    resources: mem_mb=cluster_mem_mb
+    priority: 40
     input:
         coloc = coloc_pattern
     output: temporary(clustering_pattern)
@@ -273,19 +317,21 @@ rule clustering_rule:
         skip_block = len(ld_blocks[ld_blocks.data_dir == params.ld_dir]) == 0
 
         if skip_block:
-            command = f"mkdir -p $(dirname {output}) && touch {output}"
+            command = "mkdir -p $(dirname {output}) && touch {output}".format(output=output)
         else:
             ld_block = params.ld_dir.replace(LD_BLOCK_DATA_DIR, '')
-            command = f"Rscript cluster_studies_in_ld_block.R \
+            command = "Rscript cluster_studies_in_ld_block.R \
                 --ld_block {ld_block} \
                 --completed_output_file {output} \
-                {block_list_arg}"
+                {block_list_arg}".format(ld_block=ld_block, output=output, block_list_arg=block_list_arg)
         subprocess.run(command, shell=True)
 
 rule compare_rare_rule:
-    name: f'compare_rare_per_ld_block'
+    name: 'compare_rare_per_ld_block'
     retries: 2
-    threads: 3
+    threads: 1
+    resources: mem_mb=lambda wildcards, attempt: 8000 * attempt
+    priority: 10
     input:
         standardisation = standardisation_pattern 
     output: temporary(compare_rare_pattern)
@@ -296,12 +342,12 @@ rule compare_rare_rule:
         skip_block = len(ld_blocks[ld_blocks.data_dir == params.ld_dir]) == 0
 
         if skip_block:
-            command = f"mkdir -p $(dirname {output}) && touch {output}"
+            command = "mkdir -p $(dirname {output}) && touch {output}".format(output=output)
         else:
             ld_block = params.ld_dir.replace(LD_BLOCK_DATA_DIR, '')
-            command = f"Rscript compare_rare_studies_in_ld_block.R \
+            command = "Rscript compare_rare_studies_in_ld_block.R \
                 --ld_block {ld_block} \
-                --completed_output_file {output}"
+                --completed_output_file {output}".format(ld_block=ld_block, output=output)
         subprocess.run(command, shell=True)
 
 rule compile_results:
@@ -348,8 +394,21 @@ rule compile_results:
 #         touch {output}
 #         """
 
+# Annotates the compiled SNPs that are not yet in vep_annotations_hg38.tsv.gz, so create_db keeps them.
+# Not in rule all, so its sentinel can't be left over from an earlier run
+rule annotate_new_variants:
+    input: study_extractions, rare_results, coloc_clustered_results
+    threads: 4
+    output: temporary(variant_annotation_complete_file)
+    shell:
+        """
+        Rscript annotate_new_variants.R \
+            --results_dir {version_results_dir} \
+            --completed_output_file {output}
+        """
+
 rule create_results_db:
-   input: coloc_pairwise_results, coloc_clustered_results, rare_results, study_extractions, new_studies_processed, new_traits_processed
+   input: coloc_pairwise_results, coloc_clustered_results, rare_results, study_extractions, new_studies_processed, new_traits_processed, variant_annotation_complete_file
    threads: 1
    output:
        studies_db_file = studies_db_file,

@@ -2389,7 +2389,10 @@ remove_imputations_missing_imputed_column <- function() {
 # Fixes cis blocks that the pre-4-Oct-2026 finemap bug set entirely to trans, neighbouring LD blocks inside the cis
 # window, and UKB-PPP studies whose .epi probe positions are GRCh37. Only rows labelled cis or trans with a gene
 # position change. Every changed row is written to log_file (with its old label) so the change can be reverted.
-# Run with dry_run = TRUE first; compile_results.R and create_db_from_results.R need rerunning afterwards.
+# Run with dry_run = TRUE first, and only while the pipeline is not finemapping; patch study_extractions.tsv.gz with
+# relabel_study_extractions_from_log() (or rerun compile_results.R) and rerun create_db_from_results.R afterwards.
+# Dec 2026: rerun after the rule started turning genome-wide BESD (deCODE, UKB-PPP) cis credible sets over 1Mb from
+# their gene trans, which the whole-LD-block cis extraction had tagged cis up to 25Mb away.
 relabel_finemapped_cis_trans_by_gene_distance <- function(
   dry_run = TRUE,
   mc.cores = 20,
@@ -2399,13 +2402,21 @@ relabel_finemapped_cis_trans_by_gene_distance <- function(
     "{format(Sys.time(), '%Y%m%d_%H%M')}.tsv"
   )
 ) {
+  # [f] stops pgrep matching the sh -c that system() runs it in
+  finemap_pids <- suppressWarnings(system("pgrep -f '[f]inemap_studies_in_ld_block.R'", intern = TRUE))
+  if (!dry_run && length(finemap_pids) > 0) {
+    stop("finemap_studies_in_ld_block.R is running, and would overwrite the relabelled finemapped_studies.tsv files")
+  }
   gene_positions <- vroom::vroom(
     studies_processed_file,
-    col_types = vroom::cols_only(study_name = "c", data_type = "c", gene = "c", ensg = "c"),
+    col_types = vroom::cols_only(
+      study_name = "c", data_type = "c", data_format = "c", study_location = "c", gene = "c", ensg = "c"
+    ),
     show_col_types = FALSE
   ) |>
     load_study_gene_positions()
   message(glue::glue("{sum(!is.na(gene_positions$gene_chr))} / {nrow(gene_positions)} studies have a gene position"))
+  message(glue::glue("{sum(gene_positions$genome_wide_besd)} genome-wide BESD studies"))
 
   ld_blocks <- vroom::vroom("../pipeline_steps/data/ld_blocks.tsv", show_col_types = FALSE)
   ld_info <- construct_ld_block(ld_blocks$ancestry, ld_blocks$chr, ld_blocks$start, ld_blocks$stop)
@@ -2416,14 +2427,18 @@ relabel_finemapped_cis_trans_by_gene_distance <- function(
     if (!file.exists(finemapped_studies_file)) {
       return(NULL)
     }
+    # altrep = FALSE, so the log rows aren't read lazily from the file after it is rewritten below
     finemapped_studies <- vroom::vroom(
       finemapped_studies_file,
       show_col_types = FALSE,
-      col_types = finemapped_column_types
+      col_types = finemapped_column_types,
+      altrep = FALSE
     )
     relabelled <- finemapped_studies |>
       dplyr::left_join(gene_positions, by = c("study" = "study_name")) |>
-      dplyr::mutate(new_cis_trans = cis_trans_by_gene_distance(cis_trans, chr, bp, gene_chr, gene_start, gene_stop))
+      dplyr::mutate(new_cis_trans = cis_trans_by_gene_distance(
+        cis_trans, chr, bp, gene_chr, gene_start, gene_stop, genome_wide_besd
+      ))
     if (nrow(relabelled) != nrow(finemapped_studies)) {
       stop(glue::glue("{block}: row count changed after joining gene positions"))
     }
@@ -2487,13 +2502,6 @@ load_cis_tagged_extraction_keys <- function(mc.cores = 20) {
   return(keys)
 }
 
-stop_if_finemap_is_running <- function() {
-  if (system("pgrep -f finemap_studies_in_ld_block.R", ignore.stdout = TRUE) == 0) {
-    stop("finemap_studies_in_ld_block.R is running, and it rewrites finemapped_studies.tsv. Rerun when it has finished")
-  }
-  return(invisible(NULL))
-}
-
 # One-off (Nov 2026): cis labels from the QTL source are kept, however far a credible set is from its gene (the rule
 # finemap now applies). Earlier finemap code turned cis credible sets trans when they were 1Mb or more from the
 # extraction's lead SNP, and relabel_finemapped_cis_trans_by_gene_distance() (applied 2026-11-24) turned them trans
@@ -2508,7 +2516,6 @@ restore_source_cis_in_finemapped_studies <- function(
     "{format(Sys.time(), '%Y%m%d_%H%M')}.tsv"
   )
 ) {
-  if (!dry_run) stop_if_finemap_is_running()
   cis_tagged_keys <- load_cis_tagged_extraction_keys(mc.cores)
 
   ld_blocks <- vroom::vroom("../pipeline_steps/data/ld_blocks.tsv", show_col_types = FALSE)
@@ -2622,6 +2629,216 @@ restore_source_cis_in_study_extractions <- function(
   file.rename(patched_file, study_extractions_file)
   message(glue::glue("Patched {study_extractions_file} (original kept as {backup_file})"))
   return(invisible(changes))
+}
+
+
+# One-off (Dec 2026): apply a relabel_finemapped_cis_trans_by_gene_distance() log to a results version's
+# study_extractions.tsv.gz, instead of recompiling it, as only the cis_trans column changes. Rows are matched on
+# unique_study_id and must still have the log's old label. Every column is read and written as text, so nothing else is
+# reformatted, and the patched file is checked to differ from the original in exactly the relabelled cis_trans values.
+# The original is kept as study_extractions_pre_cis_relabel.tsv.gz. Rerun create_db_from_results.R --studies_db_only
+# for the version afterwards.
+relabel_study_extractions_from_log <- function(version_results_dir, relabel_log_file, dry_run = TRUE) {
+  study_extractions_file <- file.path(version_results_dir, "study_extractions.tsv.gz")
+  backup_file <- file.path(version_results_dir, "study_extractions_pre_cis_relabel.tsv.gz")
+  patched_file <- file.path(version_results_dir, "study_extractions_patched.tsv.gz")
+  read_as_text <- function(file) {
+    return(vroom::vroom(
+      file,
+      delim = "\t",
+      col_types = vroom::cols(.default = "c"),
+      na = character(),
+      quote = "",
+      trim_ws = FALSE,
+      show_col_types = FALSE
+    ))
+  }
+
+  relabel_log <- read_as_text(relabel_log_file)
+  study_extractions <- read_as_text(study_extractions_file)
+  log_row <- match(study_extractions$unique_study_id, relabel_log$unique_study_id)
+  to_relabel <- !is.na(log_row)
+  new_labels <- relabel_log$new_cis_trans[log_row[to_relabel]]
+  if (any(study_extractions$cis_trans[to_relabel] != relabel_log$old_cis_trans[log_row[to_relabel]])) {
+    stop(glue::glue("Some study_extractions cis_trans labels don't match the old labels in {relabel_log_file}"))
+  }
+  changes <- study_extractions[to_relabel, ] |>
+    dplyr::select(ld_block, unique_study_id, study, chr, bp, old_cis_trans = cis_trans) |>
+    dplyr::mutate(new_cis_trans = new_labels)
+  message(glue::glue(
+    "{ifelse(dry_run, 'Dry run: would relabel', 'Relabelling')} {nrow(changes)} of {nrow(study_extractions)} ",
+    "study_extractions rows ({nrow(relabel_log)} credible sets in the log)"
+  ))
+  print(changes |> dplyr::count(source = sub("-.*", "", study), old_cis_trans, new_cis_trans))
+  if (dry_run || nrow(changes) == 0) {
+    return(invisible(changes))
+  }
+
+  if (!file.exists(backup_file)) {
+    file.copy(study_extractions_file, backup_file, copy.date = TRUE)
+  }
+  original <- study_extractions
+  study_extractions$cis_trans[to_relabel] <- new_labels
+  vroom::vroom_write(study_extractions, patched_file, delim = "\t", quote = "none", escape = "none", na = "NA")
+
+  patched <- read_as_text(patched_file)
+  other_columns <- setdiff(colnames(original), "cis_trans")
+  if (!identical(as.data.frame(original[other_columns]), as.data.frame(patched[other_columns]))) {
+    stop(glue::glue("Columns other than cis_trans changed in {patched_file}; {study_extractions_file} is unchanged"))
+  }
+  n_changed <- sum(original$cis_trans != patched$cis_trans)
+  if (n_changed != nrow(changes)) {
+    stop(glue::glue("{n_changed} cis_trans values changed, not {nrow(changes)}; {study_extractions_file} is unchanged"))
+  }
+
+  file.rename(patched_file, study_extractions_file)
+  message(glue::glue("Patched {study_extractions_file} (original kept as {backup_file})"))
+  return(invisible(changes))
+}
+
+
+# One-off (Dec 2026): the rare half ({name}-rare) of a summary_stats or ogquery GWAS now keeps only rare variants at
+# P <= its p_value_threshold (filter_rare_variants). Rare halves extracted before that change kept every rare variant
+# in any LD block whose best rare variant passed, which for a big GWAS is nearly every block. This trims their
+# extracted/ and standardised/ files to P <= threshold, in place (through a temp file that is checked first).
+# Results do not change: compare_rare, rare_significant_variants and rare_results only use
+# P <= lowest_p_value_threshold.
+# associations_full.db will then hold these studies' rare variants only where P <= threshold, as for new rare halves.
+# Every extracted block keeps at least its top hit, so no extraction disappears. The rare tsv sources (genebass,
+# backman, az_exwas) and GWAS uploads are not touched. Don't run it while the pipeline is running.
+# Studies come from latest/studies_processed.tsv.gz and, if it exists, pipeline_metadata/studies_to_process.tsv, so
+# rare halves extracted by a run that was stopped before compile are trimmed too.
+#   dry_run = TRUE: lists the studies and their file sizes, and estimates the saving from sample_files files
+#   dry_run = FALSE: trims every file and writes a per-file report to pipeline_metadata/
+trim_rare_half_files <- function(
+  studies_files = c(
+    glue::glue("{latest_results_dir}/studies_processed.tsv.gz"),
+    pipeline_metadata_file_paths()$studies_to_process
+  ),
+  dry_run = TRUE,
+  sample_files = 50,
+  mc.cores = 20
+) {
+  needed_columns <- c("study_name", "data_format", "variant_type", "p_value_threshold", "extracted_location")
+  studies_files <- studies_files[file.exists(studies_files)]
+  studies <- dplyr::bind_rows(lapply(studies_files, function(file) {
+    studies_in_file <- vroom::vroom(
+      file,
+      col_types = vroom::cols(.default = vroom::col_character()),
+      show_col_types = FALSE
+    ) |>
+      dplyr::select(dplyr::all_of(needed_columns))
+    return(studies_in_file)
+  })) |>
+    dplyr::filter(
+      data_format %in% c("summary_stats", "ogquery"),
+      !is.na(variant_type) & variant_type != variant_types$common
+    ) |>
+    dplyr::distinct(study_name, .keep_all = TRUE) |>
+    dplyr::mutate(p_value_threshold = dplyr::coalesce(as.numeric(p_value_threshold), lowest_p_value_threshold))
+
+  files <- dplyr::bind_rows(lapply(seq_len(nrow(studies)), function(i) {
+    location <- studies$extracted_location[i]
+    found <- c(
+      Sys.glob(file.path(location, "extracted", "*.tsv.gz")),
+      Sys.glob(file.path(location, "standardised", "*.tsv.gz"))
+    )
+    if (length(found) == 0) {
+      return(NULL)
+    }
+    return(data.frame(
+      study = studies$study_name[i],
+      file = found,
+      p_value_threshold = studies$p_value_threshold[i],
+      bytes_before = file.size(found)
+    ))
+  }))
+  message(glue::glue(
+    "{nrow(studies)} rare halves of summary_stats / ogquery GWAS; {nrow(files)} files, ",
+    "{round(sum(files$bytes_before) / 1e9, 1)} GB"
+  ))
+  if (nrow(files) == 0) {
+    return(invisible(files))
+  }
+
+  read_as_text <- function(file) {
+    return(vroom::vroom(
+      file,
+      delim = "\t",
+      col_types = vroom::cols(.default = vroom::col_character()),
+      show_col_types = FALSE,
+      progress = FALSE
+    ))
+  }
+  rows_to_keep <- function(gwas, p_value_threshold) {
+    p <- suppressWarnings(as.numeric(gwas$P))
+    keep <- !is.na(p) & p <= p_value_threshold
+    return(keep)
+  }
+
+  trim_one <- function(i) {
+    file <- files$file[i]
+    gwas <- read_as_text(file)
+    out <- data.frame(file = file, rows_before = nrow(gwas), rows_after = NA_integer_, bytes_after = NA_real_)
+    if (!"P" %in% colnames(gwas)) {
+      out$status <- "no P column, left as is"
+      return(out)
+    }
+    keep <- rows_to_keep(gwas, files$p_value_threshold[i])
+    out$rows_after <- sum(keep)
+    if (all(keep)) {
+      out$bytes_after <- files$bytes_before[i]
+      out$status <- "already trimmed"
+      return(out)
+    }
+    if (dry_run) {
+      out$status <- "would trim"
+      return(out)
+    }
+    temp_file <- sub("\\.tsv\\.gz$", ".trim_tmp.tsv.gz", file)
+    vroom::vroom_write(gwas[keep, ], temp_file, delim = "\t", na = "NA")
+    written <- read_as_text(temp_file)
+    written_matches <- nrow(written) == sum(keep) && identical(colnames(written), colnames(gwas)) &&
+      identical(as.data.frame(written), as.data.frame(gwas[keep, ]))
+    if (!written_matches) {
+      unlink(temp_file)
+      out$status <- "check failed, left as is"
+      return(out)
+    }
+    file.rename(temp_file, file)
+    out$bytes_after <- file.size(file)
+    out$status <- "trimmed"
+    return(out)
+  }
+
+  if (dry_run) {
+    set.seed(1)
+    sampled <- sample(seq_len(nrow(files)), min(sample_files, nrow(files)))
+    report <- dplyr::bind_rows(parallel::mclapply(sampled, trim_one, mc.cores = mc.cores))
+    kept_fraction <- sum(report$rows_after, na.rm = TRUE) / sum(report$rows_before[!is.na(report$rows_after)])
+    by_study <- files |>
+      dplyr::group_by(study) |>
+      dplyr::summarise(files = dplyr::n(), gb = round(sum(bytes_before) / 1e9, 2), .groups = "drop") |>
+      dplyr::arrange(dplyr::desc(gb))
+    print(head(by_study, 20))
+    message(glue::glue(
+      "Dry run: in {nrow(report)} sampled files, {round(100 * kept_fraction, 2)}% of rows have P <= threshold. ",
+      "Run with dry_run = FALSE to trim."
+    ))
+    return(invisible(list(files = files, sample = report)))
+  }
+
+  report <- dplyr::bind_rows(parallel::mclapply(seq_len(nrow(files)), trim_one, mc.cores = mc.cores))
+  report <- dplyr::left_join(files, report, by = "file")
+  report_file <- glue::glue("{pipeline_metadata_dir}/trim_rare_half_files_{format(Sys.Date(), '%Y%m%d')}.tsv")
+  vroom::vroom_write(report, report_file)
+  message(glue::glue(
+    "Trimmed {sum(report$status == 'trimmed')} of {nrow(report)} files: ",
+    "{round(sum(report$bytes_before) / 1e9, 1)} GB -> ",
+    "{round(sum(dplyr::coalesce(report$bytes_after, report$bytes_before)) / 1e9, 1)} GB. ",
+    "Not trimmed: {sum(!report$status %in% c('trimmed', 'already trimmed'))} (see {report_file})"
+  ))
+  return(invisible(report))
 }
 
 

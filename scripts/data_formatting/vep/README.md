@@ -72,6 +72,13 @@ vep -i genebass_rarevariant_info_hg38_forVEP_posupdate.txt \
 -o vep_rare_variantannotations_hg38.txt
 ```
 
+## New variants (automated)
+Since December 2026 the pipeline annotates new variants itself. After `compile_results.R`, the Snakemake rule `annotate_new_variants` runs `pipeline_steps/annotate_new_variants.R`, which collects the SNPs in `study_extractions.tsv.gz`, `rare_results.tsv.gz` and `coloc_clustered_results.tsv.gz` that are not yet in `vep_annotations_hg38.tsv.gz`, annotates them with VEP 112 and appends them to that file. The previous file is kept as `vep_annotations_hg38_previous.tsv.gz`, and each run's per-SNP status (annotated / annotated (both orientations passed) / skipped by VEP / not attempted) is logged to `pipeline_metadata/annotate_new_variants_log_<time>.tsv`. SNPs whose alleles aren't plain ACGT (D/I codes, hashed long alleles) are not attempted, and like the SNPs VEP skips, they are dropped by `create_db_from_results.R`.
 
+The pipeline ID orders alleles alphabetically, so the reference allele isn't known: each SNP is written to the VEP input in both orientations (A1/A2 and A2/A1, with `to_vep_input()` coding indels as above), and `--check_ref` keeps the one that matches the reference. Insertions have no reference bases to check, so both orientations of an indel can pass. Then the row kept is the first of: the one with a population AF from the cache, the one with an rsID, the deletion. In a 1000-SNP spike this picked the same row as the existing annotations for all 116 common indels and 132 of 144 rare ones; the 12 wrong picks had the same gene and impact, and mostly read `inframe_deletion` where the existing row read `inframe_insertion`. These SNPs are logged as "annotated (both orientations passed)".
 
+VEP is run offline with the flags above (in `pipeline_steps/vep_annotation_functions.R`), plus `--offline --cache --dir_cache {variant_annotation_dir} --cache_version 112 --fasta {fasta} --fork 4`. The program is in the pipeline image `mrcieu/genotype-phenotype-map:1.1.0` (`docker/Dockerfile`); the cache and FASTA are on disk:
+* cache: Ensembl release 112 indexed cache `homo_sapiens_vep_112_GRCh38.tar.gz`, extracted to `{variant_annotation_dir}homo_sapiens/112_GRCh38/` (next to the 113 cache)
+* FASTA: `{variant_annotation_dir}Homo_sapiens.GRCh38.dna.primary_assembly.fa.gz`, the release 112 primary assembly recompressed with `bgzip`; VEP writes its `.fai` and `.gzi` indexes next to it on first use
 
+GWAS uploads never run VEP: the worker only uses the annotation file synced to the upload server.

@@ -93,12 +93,10 @@ main <- function() {
 
   finemapped_studies <- dplyr::arrange(finemapped_studies, unique_study_id) |>
     resolve_worker_file_paths()
-  studies_to_colocalise <- load_studies_to_colocalise(finemapped_studies)
 
   run_post_coloc_clustering(
     coloc_results = coloc_results,
     finemapped_studies = finemapped_studies,
-    studies_to_colocalise = studies_to_colocalise,
     ld_block = args$ld_block,
     output_paths = paths,
     h4_threshold = h4_threshold,
@@ -112,7 +110,6 @@ main <- function() {
 run_post_coloc_clustering <- function(
   coloc_results,
   finemapped_studies,
-  studies_to_colocalise,
   ld_block,
   output_paths,
   h4_threshold = posterior_prob_h4_threshold,
@@ -137,8 +134,8 @@ run_post_coloc_clustering <- function(
     filtered_coloc_results <- coloc_results |>
       dplyr::filter(!ignore) |>
       dplyr::mutate(
-        min_p_study_a = finemapped_studies[match(unique_study_a, finemapped_studies$unique_study_id), ]$min_p,
-        min_p_study_b = finemapped_studies[match(unique_study_b, finemapped_studies$unique_study_id), ]$min_p
+        min_p_study_a = finemapped_studies$min_p[match(unique_study_a, finemapped_studies$unique_study_id)],
+        min_p_study_b = finemapped_studies$min_p[match(unique_study_b, finemapped_studies$unique_study_id)]
       )
 
     clustered_results <- cluster_coloc_results(
@@ -160,6 +157,11 @@ run_post_coloc_clustering <- function(
         "{sum(coloc_results$false_negative, na.rm = TRUE)} false negatives"
       )
     )
+
+    # the LBFs only pick each cluster's SNP, so only the clustered studies are read (a fraction of the block's studies)
+    clustered_studies <- finemapped_studies |>
+      dplyr::filter(unique_study_id %in% clustered_results$groups$unique_study_id)
+    studies_to_colocalise <- load_studies_to_colocalise(clustered_studies)
 
     additional_data_per_cluster <- find_snp_and_connectedness_per_cluster(
       clustered_results$groups,
@@ -540,15 +542,18 @@ find_snp_and_connectedness_per_cluster <- function(
       return(data.frame(component = component, snp = NA_character_, h4_connectedness = 0, h3_connectedness = 0))
     }
 
-    all_snps <- unique(unlist(lapply(all_lbf_vectors, names)))
-    cumulative_lbf <- sapply(all_snps, function(snp) {
-      return(sum(
-        sapply(all_lbf_vectors, function(vec) {
-          return(if (snp %in% names(vec)) vec[snp] else 0)
-        }),
-        na.rm = TRUE
-      ))
+    # Sum of each SNP's LBF over the cluster's studies (the first value when a study lists a SNP twice), summed in
+    # study order, by SNP in order of first appearance
+    all_lbf_vectors <- lapply(all_lbf_vectors, function(vec) {
+      return(vec[!duplicated(names(vec))])
     })
+    all_snps <- unique(unlist(lapply(all_lbf_vectors, names)))
+    cumulative_lbf <- tapply(
+      unlist(all_lbf_vectors, use.names = FALSE),
+      factor(unlist(lapply(all_lbf_vectors, names)), levels = all_snps),
+      sum,
+      na.rm = TRUE
+    )
 
     snp <- names(cumulative_lbf)[which.max(cumulative_lbf)]
 

@@ -1,4 +1,4 @@
-FROM mrcieu/genotype-phenotype-map:1.0.0
+FROM mrcieu/genotype-phenotype-map:1.1.0
 
 RUN if ! id -u opc > /dev/null 2>&1; then \
       groupadd -g 1000 opc && \

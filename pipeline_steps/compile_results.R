@@ -119,8 +119,13 @@ main <- function() {
   vroom::vroom_write(pipeline_data$study_extractions, args$study_extractions_file)
   vroom::vroom_write(pipeline_data$rare_results, args$rare_results_file)
   vroom::vroom_write(pipeline_data$coloc_clustered_results, args$coloc_clustered_results_file)
-  # vroom_write fails on >2GB chunks ("too large a block specified") at ~1B rows; fwrite handles it
-  data.table::fwrite(pipeline_data$coloc_pairwise_results, args$coloc_pairwise_results_file, sep = "\t", na = "NA")
+  # vroom_write fails on >2GB chunks ("too large a block specified") at ~1B rows; fwrite handles it.
+  # nThread is given as the per LD block reads call setDTthreads(1) for the whole process, and gzipping ~1B rows on
+  # 1 thread takes ~3 hours
+  data.table::fwrite(
+    pipeline_data$coloc_pairwise_results, args$coloc_pairwise_results_file,
+    sep = "\t", na = "NA", nThread = 16
+  )
   return()
 }
 
@@ -182,9 +187,11 @@ aggregate_data_produced_by_pipeline <- function(
   # unfiltered pairwise table exceeds R's ~2.1B row limit. Keep weakly informative
   # pairs only (H3 or H4 above a low floor); full pairs remain in per-block files.
   coloc_pairwise_compile_pp_threshold <- 0.2
+  # one fork per file, as a forked child can't return more than 2GB, and 1 file at a time (~190GB of gz) took ~2 hours
   coloc_pairwise_results <- parallel::mclapply(
     pairwise_coloc_input_files,
-    mc.cores = 1,
+    mc.cores = 8,
+    mc.preschedule = FALSE,
     function(file) {
       data.table::setDTthreads(1)
       pairs <- data.table::fread(file, showProgress = FALSE)
@@ -275,8 +282,12 @@ aggregate_data_produced_by_pipeline <- function(
     traits_processed <- data.frame(data_type = c(), study_name = c(), trait = c())
   }
 
-  traits_unprocessed <- studies_processed |>
-    dplyr::filter(!study_name %in% traits_processed$study_name & !trait %in% traits_processed$study_name) |>
+  # A trait row is made only by the study that owns it (study_name == trait), so {name}-rare shares {name}'s
+  # trait. The owner comes from studies_to_process when only another study of its trait has extractions
+  traits_unprocessed <- dplyr::bind_rows(studies_processed, studies_to_process) |>
+    dplyr::filter(study_name == trait & trait %in% studies_processed$trait) |>
+    dplyr::filter(!study_name %in% traits_processed$study_name) |>
+    dplyr::distinct(study_name, .keep_all = TRUE) |>
     dplyr::select(data_type, study_name, trait_name) |>
     dplyr::rename(trait = trait_name)
 
@@ -302,8 +313,12 @@ aggregate_data_produced_by_pipeline <- function(
     # Whole studies are only removed by block list rows without a cis_trans
     studies_processed <- studies_processed |>
       dplyr::filter(!is_study_blocked(block_list, study_name, rep(NA_character_, dplyr::n())))
+    # A blocked study's trait stays while a kept study (e.g. its rare exome partner) still uses it
     traits_processed <- traits_processed |>
-      dplyr::filter(!is_study_blocked(block_list, study_name, rep(NA_character_, dplyr::n())))
+      dplyr::filter(
+        !is_study_blocked(block_list, study_name, rep(NA_character_, dplyr::n())) |
+          study_name %in% studies_processed$trait
+      )
 
     coloc_pairwise_results <- coloc_pairwise_results |>
       dplyr::filter(
@@ -365,7 +380,8 @@ aggregate_data_produced_by_pipeline <- function(
     finemapped_studies <- finemapped_studies |> dplyr::filter(paste(study, ld_block) %in% released_key_strings)
 
     studies_processed <- studies_processed |> dplyr::filter(study_name %in% released_keys$study)
-    traits_processed <- traits_processed |> dplyr::filter(study_name %in% released_keys$study)
+    traits_processed <- traits_processed |>
+      dplyr::filter(study_name %in% c(released_keys$study, studies_processed$trait))
   }
 
   return(list(

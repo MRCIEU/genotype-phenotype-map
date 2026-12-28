@@ -26,6 +26,20 @@ only_test <- if (!is.na(args$only) && nchar(trimws(args$only)) > 0) {
 TEST_DIR <- "./tests/testthat"
 UNIT_TEST_DIR <- "/local-scratch/projects/genotype-phenotype-map/test/unit/"
 OUTPUT_FILE_PATH <- "./tests/testing_complete.txt"
+# What the tests cover: keep in step with the check in .github/workflows/main.yml
+TESTED_PATHS <- "pipeline_steps worker tests Snakefile config.yaml"
+UNTESTED_PATHS <- "':!pipeline_steps/data' ':!tests/testing_complete.txt'"
+
+tested_commit <- trimws(system("git rev-parse HEAD", intern = TRUE)[1])
+if (is.null(only_test)) {
+  uncommitted <- system(paste("git status --porcelain --", TESTED_PATHS, UNTESTED_PATHS), intern = TRUE)
+  if (length(uncommitted) > 0) {
+    message(
+      "WARNING: these changes are not committed, so CI will ask for another run once they are:\n",
+      paste(uncommitted, collapse = "\n")
+    )
+  }
+}
 
 
 # Test setup: set env vars if not already set
@@ -113,15 +127,22 @@ tryCatch(
       stop(paste("Failed tests:", paste(failed_tests, collapse = ", ")))
     }
 
-    branch_name <- trimws(system("git rev-parse --abbrev-ref HEAD", intern = TRUE)[1])
-    status_message <- paste("SUCCESS: All tests passed on branch:", branch_name)
-    writeLines(status_message, con = OUTPUT_FILE_PATH)
     message("\n✅ SUCCESS: All tests passed.")
-    message(status_message)
+    if (is.null(only_test)) {
+      branch_name <- trimws(system("git rev-parse --abbrev-ref HEAD", intern = TRUE)[1])
+      status_message <- c(
+        paste("SUCCESS: All tests passed on branch:", branch_name),
+        paste("Tested commit:", tested_commit)
+      )
+      writeLines(status_message, con = OUTPUT_FILE_PATH)
+      message(paste(status_message, collapse = "\n"))
+    } else {
+      message("Only ran the ", only_test, " tests, so ", OUTPUT_FILE_PATH, " is unchanged")
+    }
   },
   error = function(e) {
     message("\n❌ FAILURE: Some tests failed or had errors.")
-    writeLines(e$message, con = OUTPUT_FILE_PATH)
+    if (is.null(only_test)) writeLines(e$message, con = OUTPUT_FILE_PATH)
     return()
   }
 )

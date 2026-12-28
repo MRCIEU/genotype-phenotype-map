@@ -530,5 +530,19 @@ gwas_upload_db <- list(
       eaf REAL CHECK (eaf BETWEEN 0 AND 1) NOT NULL,
       imputed BOOLEAN NOT NULL
     )"
+  ),
+  rare_results = list(
+    name = "rare_results",
+    query = "CREATE TABLE rare_results (
+      gwas_upload_id INTEGER,
+      rare_result_group_id INTEGER,
+      existing_study_id INTEGER,
+      existing_study_extraction_id INTEGER,
+      upload_study_extraction_id INTEGER,
+      variant_id INTEGER NOT NULL,
+      ld_block_id INTEGER,
+      gene_id INTEGER,
+      min_p DOUBLE CHECK (min_p BETWEEN 0 AND 1)
+    )"
   )
 )

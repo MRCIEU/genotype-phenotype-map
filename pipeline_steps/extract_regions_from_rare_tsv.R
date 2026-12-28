@@ -1,4 +1,5 @@
 source("constants.R")
+source("common_extraction_functions.R")
 
 # Input study_location and extracted_location from study metadata file
 parser <- argparser::arg_parser("Extract genomic regions from sequencing GWAS summary statistics")
@@ -26,9 +27,6 @@ args <- argparser::parse_args(parser)
 ld_blocks <- vroom::vroom("data/ld_blocks.tsv", show_col_types = F)
 ld_blocks$ld_block_string <- ld_block_string(ld_blocks$ancestry, ld_blocks$chr, ld_blocks$start, ld_blocks$stop)
 
-# Lower MAF theshold (for 10 expected observations of minor allele in 431,000 Europeans (approx n UKB))
-eaf_min_threshold <- 0.000012
-eaf_max_threshold <- 0.01
 required_columns <- c("CHR", "BP", "EA", "OA", "EAF", "BETA", "SE", "P")
 beneficial_columns <- c("GENE", "ANNOTATION")
 
@@ -51,7 +49,7 @@ main <- function() {
   gwas <- vroom::vroom(study$study_location, show_col_types = F)
   gwas <- check_gwas(gwas)
 
-  gwas <- filter_snps(gwas)
+  gwas <- filter_rare_variants(gwas)
   if (nrow(gwas) == 0) {
     empty_extracted_snps <- data.frame(
       chr = character(),
@@ -88,25 +86,6 @@ check_gwas <- function(gwas) {
   } else {
     stop("Study must have BETA and SE or OR and CI_UPPER/CI_LOWER plus CHR, BP, EA, OA, EAF, P")
   }
-}
-
-filter_snps <- function(gwas) {
-  study_cols <- colnames(gwas)
-
-  if (!all(c("CHR", "P", "EAF") %in% study_cols)) {
-    stop("Missing CHR, P or EAF column")
-  }
-
-  gwas_filt <- gwas |>
-    dplyr::filter(
-      CHR %in% seq(1, 22),
-      (
-        (EAF <= eaf_max_threshold & EAF >= eaf_min_threshold) |
-          (1 - EAF <= eaf_max_threshold & 1 - EAF >= eaf_min_threshold)
-      )
-    ) |>
-    dplyr::arrange(CHR, BP)
-  return(gwas_filt)
 }
 
 split_into_regions <- function(gwas, study, p_value_threshold) {

@@ -12,6 +12,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v2
+      with:
+        # The tests check below compares the commit the tests ran on with the head of the branch
+        fetch-depth: 0
     - uses: r-lib/actions/setup-r@v2
     - name: Install lintr
       # Pin to the same version as docker://mrcieu/genotype-phenotype-map:1.1.0
@@ -25,13 +28,30 @@ jobs:
     - name: Check that tests have been run successfully
       env:
         BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       run: |
         if [ ! -f tests/testing_complete.txt ]; then
           echo "Tests have not been run successfully,  please run Rscript tests/testthat/run_tests.R and commit the results"
           exit 1
         fi
-        if [ "$BRANCH_NAME" != "main" ] && ! grep -q "$BRANCH_NAME" tests/testing_complete.txt; then
+        if [ "$BRANCH_NAME" = "main" ]; then
+          exit 0
+        fi
+        if ! grep -qxF "SUCCESS: All tests passed on branch: $BRANCH_NAME" tests/testing_complete.txt; then
           echo "Tests have not been run successfully for branch: $BRANCH_NAME, please run Rscript tests/testthat/run_tests.R and commit the results"
+          exit 1
+        fi
+        TESTED_COMMIT=$(sed -n 's/^Tested commit: //p' tests/testing_complete.txt)
+        if [ -z "$TESTED_COMMIT" ] || ! git cat-file -e "$TESTED_COMMIT^{commit}"; then
+          echo "The commit the tests ran on ('$TESTED_COMMIT') is not in this repository, please run Rscript tests/testthat/run_tests.R again and commit the results"
+          exit 1
+        fi
+        # What the tests cover: keep in step with TESTED_PATHS in tests/testthat/run_tests.R
+        CHANGED=$(git diff --name-only "$TESTED_COMMIT" "$HEAD_SHA" -- pipeline_steps worker tests Snakefile config.yaml \
+          ':!pipeline_steps/data' ':!tests/testing_complete.txt')
+        if [ -n "$CHANGED" ]; then
+          echo "These files changed after the tests ran on $TESTED_COMMIT, please run Rscript tests/testthat/run_tests.R again and commit the results:"
+          echo "$CHANGED"
           exit 1
         fi
 

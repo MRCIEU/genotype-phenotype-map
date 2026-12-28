@@ -48,8 +48,6 @@ for (expression in parse(file.path(pipeline_steps_dir, "identify_studies_to_proc
   if (is_function_definition) eval(expression, envir = identify_functions)
 }
 
-ogquery_test_release <- file.path(repo_root, "tests/data/ogquery/hybrid_observed")
-
 ogquery_entry <- function(data_location, reference_build = reference_builds$GRCh38, rare_variant_type = "rare_wgs") {
   return(data.frame(
     id_pattern = "*", data_type = data_types$phenotype, source = "manual", data_format = data_formats$ogquery,

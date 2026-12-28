@@ -20,6 +20,11 @@ simulation_info <- vroom::vroom(file.path(unit_fixtures_dir, "gwas/simulation_in
 fixture_sample_size <- simulation_info$sample_size
 causal_snps <- vroom::vroom(file.path(unit_fixtures_dir, "gwas/causal_snps.tsv"), show_col_types = FALSE)
 
+# A copy of ogquery's own hybrid_observed test release (format 0.3.0): 400 synthetic variants per analysis on
+# chr1:1,000-499,000, see tests/data/ogquery/README.md
+utils::untar(file.path(repo_root, "tests/data/ogquery/hybrid_observed.tar.gz"), exdir = tempdir())
+ogquery_test_release <- file.path(tempdir(), "hybrid_observed")
+
 fixture_path <- function(...) {
   return(file.path(unit_fixtures_dir, ...))
 }

@@ -446,9 +446,6 @@ test_that("extract summary_stats: an unsupported reference build gives a clear e
 
 # ogquery ----------------------------------------------------------------------------------------------------------
 
-# A copy of ogquery's own hybrid_observed test release (format 0.3.0): 400 synthetic variants per analysis on
-# chr1:1,000-499,000, see tests/data/ogquery/README.md
-ogquery_test_release <- file.path(repo_root, "tests/data/ogquery/hybrid_observed")
 ogs_00011_release <- "/local-scratch/data/opengwas/opengwasdb/stores/ogs-00011/store.opengwasdb"
 
 ogquery_study <- function(analysis_id = "trait_a", study_name = "unit-ogquery", release = ogquery_test_release, ...) {

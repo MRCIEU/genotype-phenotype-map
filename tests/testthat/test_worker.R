@@ -6,12 +6,16 @@ ld_block_of_interest <- "EUR/1/101384499-103762931"
 study_to_compare <- "22d5cdd8-ac0b-bb58-d2c3-c342ac8ec78b"
 
 setup({
-  real_ld_block_data_dir <- sub("/test/e2e/", "/", ld_block_data_dir)
-  existing_finemapped_studies <- glue::glue("{ld_block_of_interest}/finemapped_studies.tsv")
+  # A frozen copy of the main pipeline's studies near the upload's signal
+  existing_finemapped_studies <- glue::glue("{data_dir}/input_studies/worker_existing_studies/finemapped_studies.tsv")
+  if (!file.exists(existing_finemapped_studies)) {
+    stop("Missing ", existing_finemapped_studies, ", build it with tests/generate_worker_fixture.R")
+  }
   dir.create(glue::glue("{ld_block_data_dir}/{ld_block_of_interest}"), recursive = TRUE, showWarnings = FALSE)
   file.copy(
-    glue::glue("{real_ld_block_data_dir}/{existing_finemapped_studies}"),
-    glue::glue("{ld_block_data_dir}/{ld_block_of_interest}/finemapped_studies.tsv")
+    existing_finemapped_studies,
+    glue::glue("{ld_block_data_dir}/{ld_block_of_interest}/finemapped_studies.tsv"),
+    overwrite = TRUE
   )
   if (dir.exists(glue::glue("{data_dir}/gwas_upload"))) {
     unlink(glue::glue("{data_dir}/gwas_upload"), recursive = TRUE)

@@ -26,13 +26,14 @@ GWAS/QTL summary-statistics pipeline: ingest studies (opengwas/besd/tsv/summary_
 
 - `make lint` — lintr on all R files. lintr is pinned to **3.3.0.1** (in `.github/workflows/main.yml` and `docker/requirements.R`); a different version gives different results.
 - `make format` — styler; `make lint-summary` — lint summary.
-- `make test` — `Rscript tests/testthat/run_tests.R`, ~15 min.
+- `make test` — `Rscript tests/testthat/run_tests.R`, ~10 min.
 
 ## Testing (critical)
 
-- Tests are **not** run in CI. Run locally before merging. They require the large test datasets at the hard-coded paths `/local-scratch/projects/genotype-phenotype-map/test/e2e/` (pipeline/worker) and `.../test/unit/` (step tests; fixtures built once by `tests/generate_unit_fixtures.R`) (see `tests/testthat/run_tests.R`) plus all R packages from `docker/requirements.R`.
-- On success, tests overwrite `tests/testing_complete.txt` with `SUCCESS: All tests passed on branch: <branch>`. CI fails if this file is missing or lacks the PR branch name — so after running tests, **commit `tests/testing_complete.txt`**.
-- Subset runs: `Rscript tests/testthat/run_tests.R --only worker|pipeline|unit`; add `--dont_delete` to keep test output for debugging.
+- Tests are **not** run in CI. Run locally before merging. They require the large test datasets at the hard-coded paths `/local-scratch/projects/genotype-phenotype-map/test/e2e/` (pipeline/worker) and `.../test/unit/` (step tests; fixtures built once by `tests/generate_unit_fixtures.R`; the worker test's existing studies are a frozen copy built once by `tests/generate_worker_fixture.R`) (see `tests/testthat/run_tests.R`) plus all R packages from `docker/requirements.R`.
+- Only a full run writes `tests/testing_complete.txt`: `SUCCESS: All tests passed on branch: <branch>` and `Tested commit: <sha>`. CI fails if it lacks the PR branch name, or if tested code (`pipeline_steps/` except its `data/`, `worker/`, `tests/`, `Snakefile`, `config.yaml`) changed after that commit — so commit the code, run the full tests, then **commit `tests/testing_complete.txt`**.
+- Test data: small, synthetic or public files go in `tests/data/`; large files and anything with participant-level data stay on local-scratch, with a script that rebuilds them.
+- Subset runs (don't count for CI): `Rscript tests/testthat/run_tests.R --only worker|pipeline|unit`; add `--dont_delete` to keep test output for debugging.
 
 ## Architecture notes
 

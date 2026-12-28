@@ -40,16 +40,36 @@ Tests require substantial test data and are not run in GitHub Actions. You must 
 make test
 ```
 
-This takes around 15 minutes and validates the pipeline and pipeline worker.
+This takes around 10 minutes and validates the pipeline and pipeline worker.
 
 There are 3 types of tests currently:
 1. Unit: tests the pipeline_steps/ code at the script level.
 2. Pipeline: tests the whole pipeline flow from front to back
 3. Worker: tests that the pipeline worker that runs on the server is functioning correctly
 
-All test data is currently located in `/local-scratch/projects/genotype-phenotype-map/test`.  As the pipeline needs
-large amounts of data to test, it is not stored inside the repository itself.  As a basic workaround for CI automation,
-`make test` writes to a file `testing_complete.txt`, which is checked by the CI pipeline before any PR is allowed to be merged.
+To run one suite, or one unit test file, while working on something:
+
+```bash
+Rscript tests/testthat/run_tests.R --only unit    # or pipeline, or worker
+Rscript -e 'testthat::test_file("tests/testthat/unit/test_extract.R")'
+```
+
+Test data lives in two places, `tests/data/` and local-scratch:
+
+| Where | What | How to rebuild it |
+|-------|------|-------------------|
+| `tests/data/` | Small, synthetic or public files, versioned with the tests | In git |
+| `/local-scratch/projects/genotype-phenotype-map/test/unit/fixtures` | Inputs of the unit tests | `tests/generate_unit_fixtures.R` |
+| `/local-scratch/projects/genotype-phenotype-map/test/e2e/data/input_studies/worker_existing_studies` | Main pipeline studies that the worker test's upload colocalises with | `tests/generate_worker_fixture.R` |
+| `/local-scratch/projects/genotype-phenotype-map/test/e2e/data`, the rest | Input studies of the pipeline test, the worker test's compare upload | No script yet |
+
+Large files, and anything with participant-level data (such as reference panel genotypes), must stay on
+local-scratch: this repository is public. The LD reference panel and liftover files are links to the production data.
+
+GitHub Actions can't run the tests, so it checks `tests/testing_complete.txt` instead, which a full `make test` writes.
+A PR passes if the tests passed on its branch, and `pipeline_steps/` (except `pipeline_steps/data/`), `worker/`,
+`tests/`, `Snakefile` and `config.yaml` haven't changed since the commit they ran on. So before merging: commit your
+changes, run `make test`, then commit `tests/testing_complete.txt`. `--only` runs don't count, and leave the file as it is.
 
 #### Linting
 

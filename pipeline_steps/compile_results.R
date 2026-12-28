@@ -313,8 +313,12 @@ aggregate_data_produced_by_pipeline <- function(
     # Whole studies are only removed by block list rows without a cis_trans
     studies_processed <- studies_processed |>
       dplyr::filter(!is_study_blocked(block_list, study_name, rep(NA_character_, dplyr::n())))
+    # A blocked study's trait stays while a kept study (e.g. its rare exome partner) still uses it
     traits_processed <- traits_processed |>
-      dplyr::filter(!is_study_blocked(block_list, study_name, rep(NA_character_, dplyr::n())))
+      dplyr::filter(
+        !is_study_blocked(block_list, study_name, rep(NA_character_, dplyr::n())) |
+          study_name %in% studies_processed$trait
+      )
 
     coloc_pairwise_results <- coloc_pairwise_results |>
       dplyr::filter(
@@ -376,7 +380,8 @@ aggregate_data_produced_by_pipeline <- function(
     finemapped_studies <- finemapped_studies |> dplyr::filter(paste(study, ld_block) %in% released_key_strings)
 
     studies_processed <- studies_processed |> dplyr::filter(study_name %in% released_keys$study)
-    traits_processed <- traits_processed |> dplyr::filter(study_name %in% released_keys$study)
+    traits_processed <- traits_processed |>
+      dplyr::filter(study_name %in% c(released_keys$study, studies_processed$trait))
   }
 
   return(list(

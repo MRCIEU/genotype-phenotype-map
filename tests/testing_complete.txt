@@ -1,2 +1,2 @@
 SUCCESS: All tests passed on branch: feature/common-rare-gwas-ingestion
-Tested commit: 8f65b8f5d2e0e88230af0d76dc22145a32e455d6
+Tested commit: 23b6a7132f905502d7ec9acb20d9045052a15b67

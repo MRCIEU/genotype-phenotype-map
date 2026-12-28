@@ -372,4 +372,11 @@ test_that("worker compile: rare results at annotated variants, with their extrac
   upload_2 <- results$compare_updates[[2]]
   expect_setequal(upload_1$rare_results$study, c("upload_3-rare", "ext_r", "upload_1-rare"))
   expect_equal(nrow(upload_2$rare_results), 0)
+
+  # upload_1's own run may not have stored this extraction, so it is sent for upload_1 and not as the worker's own
+  expect_equal(upload_1$study_extractions$unique_study_id, "upload_1-rare_EUR_1_5000-A-G")
+  expect_equal(upload_1$study_extractions$snp, rare_snp)
+  expect_equal(upload_1$study_extractions$file, "/other/upload_1/rare/standardised/EUR_1_5000.tsv.gz")
+  expect_equal(nrow(upload_2$study_extractions), 0)
+  expect_false("upload_1-rare" %in% results$study_extractions$study)
 })

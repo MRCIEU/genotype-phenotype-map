@@ -198,10 +198,12 @@ compile_results <- function(gwas_info) {
       "study", "unique_study_id", "snp", "chr", "bp", "min_p", "ld_block", "file", "file_with_lbfs"
     )))
 
-  upload_rare_study <- paste0(gwas_info$metadata$guid, "-rare")
+  # A compared upload only has a stored rare extraction where its own run found a rare group, so its rows here are sent
+  # in its compare update. The API needs them to resolve its rare results.
+  rare_study_extractions <- data.frame()
   if (nrow(rare_results) > 0) {
     rare_study_extractions <- rare_results |>
-      dplyr::filter(study == upload_rare_study) |>
+      dplyr::filter(study %in% paste0(view_guids, "-rare")) |>
       dplyr::distinct(unique_study_id, .keep_all = TRUE) |>
       dplyr::transmute(
         study,
@@ -214,7 +216,10 @@ compile_results <- function(gwas_info) {
         file,
         file_with_lbfs = NA_character_
       )
-    study_extractions <- dplyr::bind_rows(study_extractions, rare_study_extractions)
+    study_extractions <- dplyr::bind_rows(
+      study_extractions,
+      dplyr::filter(rare_study_extractions, study == paste0(gwas_info$metadata$guid, "-rare"))
+    )
   }
   vroom::vroom_write(study_extractions, compiled_study_extractions_file)
 
@@ -243,8 +248,11 @@ compile_results <- function(gwas_info) {
       variant_annotations
     )
     compare_rare_results <- data.frame()
+    compare_rare_extractions <- data.frame()
     if (nrow(rare_results) > 0) {
-      compare_rare_groups <- rare_results$rare_result_group_id[rare_results$study == paste0(compare_guids[i], "-rare")]
+      compare_rare_study <- paste0(compare_guids[i], "-rare")
+      compare_rare_extractions <- dplyr::filter(rare_study_extractions, study == compare_rare_study)
+      compare_rare_groups <- rare_results$rare_result_group_id[rare_results$study == compare_rare_study]
       compare_rare_results <- rare_results |>
         dplyr::filter(rare_result_group_id %in% compare_rare_groups) |>
         dplyr::select(rare_result_group_id, unique_study_id, study, snp, ld_block, min_p, gene)
@@ -254,6 +262,7 @@ compile_results <- function(gwas_info) {
       ld_blocks = I(compare_view$ld_blocks),
       coloc_pairs = compare_view$coloc_pairwise_results,
       coloc_groups = compare_view$coloc_clustered_results,
+      study_extractions = compare_rare_extractions,
       associations = compare_associations,
       rare_results = compare_rare_results
     ))

@@ -2,6 +2,8 @@ source("constants.R")
 library(dplyr)
 dplyr.summarise.inform <- FALSE
 
+set.seed(42) # cluster_infomap() is random
+
 parser <- argparser::arg_parser("Cluster pairwise coloc results for an LD block")
 parser <- argparser::add_argument(
   parser,
@@ -33,6 +35,11 @@ parser <- argparser::add_argument(
 args <- argparser::parse_args(parser)
 
 min_internal_degree_percentage <- 0.05
+# rescue_low_power_studies(): the bar for new groups and strong clusters, and the least of any cluster that a satellite
+# may colocalise with. Lowering the second lets weakly connected clusters gain studies that match their connectedness
+rescue_min_connectedness <- 0.85
+rescue_min_group_size <- 3
+rescue_satellite_min_coverage <- 0.85
 
 main <- function() {
   start_time <- Sys.time()
@@ -158,9 +165,11 @@ run_post_coloc_clustering <- function(
       )
     )
 
-    # the LBFs only pick each cluster's SNP, so only the clustered studies are read (a fraction of the block's studies)
+    # the LBFs only pick each cluster's SNP, so only the clustered studies are read (a fraction of the block's studies),
+    # without the satellites, which never move a cluster's SNP
+    snp_groups <- dplyr::filter(clustered_results$groups, rescue_type != "satellite")
     clustered_studies <- finemapped_studies |>
-      dplyr::filter(unique_study_id %in% clustered_results$groups$unique_study_id)
+      dplyr::filter(unique_study_id %in% snp_groups$unique_study_id)
     studies_to_colocalise <- load_studies_to_colocalise(clustered_studies)
 
     additional_data_per_cluster <- find_snp_and_connectedness_per_cluster(
@@ -177,12 +186,14 @@ run_post_coloc_clustering <- function(
         ld_block = character(),
         snp = character(),
         h4_connectedness = numeric(),
-        h3_connectedness = numeric()
+        h3_connectedness = numeric(),
+        rescue_type = character()
       )
     } else {
       clustered_results$groups <- clustered_results$groups |>
         dplyr::mutate(ld_block = ld_block) |>
         dplyr::left_join(additional_data_per_cluster, by = "component") |>
+        dplyr::relocate(rescue_type, .after = dplyr::last_col()) |>
         dplyr::arrange(component)
     }
 
@@ -197,7 +208,8 @@ run_post_coloc_clustering <- function(
         ld_block = character(),
         snp = character(),
         h4_connectedness = numeric(),
-        h3_connectedness = numeric()
+        h3_connectedness = numeric(),
+        rescue_type = character()
       )
     )
   }
@@ -390,6 +402,16 @@ cluster_coloc_results <- function(
     component = igraph::V(modified_pruned_graph)$component
   )
 
+  rescued <- rescue_low_power_studies(
+    coloc_results,
+    h4_graph,
+    coloc_groups,
+    finemapped_studies,
+    h4_threshold = h4_threshold
+  )
+  new_group_log <- dplyr::filter(rescued$rescue_log, rescue_type == "new_group")
+  satellite_log <- dplyr::filter(rescued$rescue_log, rescue_type == "satellite")
+
   message(glue::glue("Summary of pruning:"))
   message(glue::glue("  Initial vertices (after H4 adj matrix): {igraph::vcount(h4_graph)}"))
   message(glue::glue("  Initial edges (after H4 adj matrix): {igraph::ecount(h4_graph)}"))
@@ -397,12 +419,210 @@ cluster_coloc_results <- function(
   message(glue::glue("  Final edges after all pruning: {igraph::ecount(modified_pruned_graph)}"))
   message(glue::glue("  Total vertices removed from clustering: {length(pruned_studies)}"))
   message(glue::glue("  Total edges removed from clustering: {nrow(pruned_edges)}"))
+  message(glue::glue("  Low-power groups added: {nrow(new_group_log)} ({sum(new_group_log$n_added)} studies)"))
+  message(glue::glue(
+    "  Low-power satellites added to existing clusters: {sum(satellite_log$n_added)} ",
+    "({sum(satellite_log$n_rejected)} rejected for lowering connectedness)"
+  ))
 
   return(list(
     unpruned_graph = h4_graph,
     pruned_graph = modified_pruned_graph,
-    groups = coloc_groups,
-    pruned_edges = pruned_edges
+    groups = rescued$coloc_groups,
+    pruned_edges = pruned_edges,
+    raw_h4_components = rescued$raw_h4_components,
+    rescue_log = rescued$rescue_log
+  ))
+}
+
+#' Adds back low-power studies: those with an H4 link that the p-value cut in make_adjacency_matrix() removed
+#'
+#' The existing clusters and their members are unchanged. Two kinds of study are added, tagged in rescue_type:
+#' * satellite: a study that colocalises with most of one existing cluster joins it, unless that would lower the
+#'   cluster's connectedness below min(its connectedness now, rescue_min_connectedness)
+#' * new_group: of the low-power studies left after that, a connected group where nearly all pairs colocalise becomes a
+#'   new cluster, even if some of its studies also colocalise with others outside the group
+#'
+#' @param coloc_results Coloc results of the block, without ignored pairs and studies
+#' @param h4_graph The H4 graph after the p-value cut, before any pruning. Its studies are never rescued
+#' @param coloc_groups The existing clusters: unique_study_id and component
+#' @return A list with coloc_groups (now with rescue_type), raw_h4_components (the components of the H4 graph without
+#'   the p-value cut) and rescue_log (one row per new group, and per existing cluster that had candidate satellites)
+rescue_low_power_studies <- function(
+  coloc_results,
+  h4_graph,
+  coloc_groups,
+  finemapped_studies,
+  h4_threshold = posterior_prob_h4_threshold
+) {
+  # with no clusters, the igraph attributes that coloc_groups is made from are NULL
+  coloc_groups <- data.frame(
+    unique_study_id = as.character(coloc_groups$unique_study_id),
+    component = as.integer(coloc_groups$component)
+  ) |>
+    dplyr::mutate(rescue_type = "none")
+
+  tested_pairs <- data.frame(
+    unique_study_a = coloc_results$unique_study_a,
+    unique_study_b = coloc_results$unique_study_b,
+    is_h4 = dplyr::coalesce(coloc_results$h4 >= h4_threshold, FALSE)
+  )
+  raw_h4_graph <- igraph::graph_from_data_frame(dplyr::filter(tested_pairs, is_h4), directed = FALSE)
+  raw_h4_membership <- igraph::components(raw_h4_graph)$membership
+  raw_h4_components <- data.frame(
+    unique_study_id = as.character(names(raw_h4_membership)),
+    component = as.integer(raw_h4_membership)
+  )
+  study_info <- finemapped_studies[match(raw_h4_components$unique_study_id, finemapped_studies$unique_study_id), ]
+  h4_studies <- raw_h4_components |>
+    dplyr::mutate(
+      study = study_info$study,
+      min_p = study_info$min_p,
+      low_power = !unique_study_id %in% igraph::V(h4_graph)$name
+    )
+
+  # Satellites. A study's cluster is the one it is in, or the only one it colocalises with enough of to join
+  tested_pairs <- tested_pairs |>
+    dplyr::mutate(
+      cluster_a = coloc_groups$component[match(unique_study_a, coloc_groups$unique_study_id)],
+      cluster_b = coloc_groups$component[match(unique_study_b, coloc_groups$unique_study_id)]
+    )
+  clusters <- tested_pairs |>
+    dplyr::filter(cluster_a == cluster_b) |>
+    dplyr::group_by(component = cluster_a) |>
+    dplyr::summarise(n_h4 = sum(is_h4), n_tested = dplyr::n()) |>
+    dplyr::inner_join(dplyr::count(coloc_groups, component, name = "size"), by = "component") |>
+    dplyr::mutate(connectedness = n_h4 / n_tested)
+
+  h4_pairs <- dplyr::filter(tested_pairs, is_h4)
+  candidates <- data.frame(
+    unique_study_id = c(h4_pairs$unique_study_a, h4_pairs$unique_study_b),
+    component = c(h4_pairs$cluster_b, h4_pairs$cluster_a)
+  ) |>
+    dplyr::filter(!is.na(component) & unique_study_id %in% h4_studies$unique_study_id[h4_studies$low_power]) |>
+    dplyr::count(unique_study_id, component, name = "n_cluster_h4") |>
+    dplyr::inner_join(clusters, by = "component") |>
+    dplyr::mutate(coverage = n_cluster_h4 / size) |>
+    dplyr::filter(
+      coverage >= pmax(rescue_satellite_min_coverage, pmin(rescue_min_connectedness, connectedness))
+    ) |>
+    dplyr::add_count(unique_study_id, name = "n_clusters") |>
+    dplyr::filter(n_clusters == 1) |>
+    dplyr::inner_join(dplyr::select(h4_studies, unique_study_id, study, min_p), by = "unique_study_id") |>
+    dplyr::arrange(component, dplyr::desc(coverage), min_p)
+
+  pairs_per_cluster <- tested_pairs |>
+    dplyr::mutate(
+      cluster_a = dplyr::coalesce(cluster_a, candidates$component[match(unique_study_a, candidates$unique_study_id)]),
+      cluster_b = dplyr::coalesce(cluster_b, candidates$component[match(unique_study_b, candidates$unique_study_id)])
+    ) |>
+    dplyr::filter(cluster_a == cluster_b & cluster_a %in% candidates$component)
+  pairs_per_cluster <- split(pairs_per_cluster, pairs_per_cluster$cluster_a)
+
+  # Satellites often don't colocalise with each other, so they join one at a time, the best connected first.
+  # Unnamed, as bind_rows() reads a named list as one data frame
+  satellites <- lapply(unname(split(candidates, candidates$component)), function(cluster_candidates) {
+    cluster <- cluster_candidates[1, ]
+    members <- coloc_groups$unique_study_id[coloc_groups$component == cluster$component]
+    member_studies <- finemapped_studies$study[match(members, finemapped_studies$unique_study_id)]
+
+    pairs <- pairs_per_cluster[[as.character(cluster$component)]]
+    ids <- c(members, cluster_candidates$unique_study_id)
+    h4_matrix <- matrix(NA, length(ids), length(ids), dimnames = list(ids, ids))
+    h4_matrix[cbind(pairs$unique_study_a, pairs$unique_study_b)] <- pairs$is_h4
+    h4_matrix[cbind(pairs$unique_study_b, pairs$unique_study_a)] <- pairs$is_h4
+
+    n_h4 <- cluster$n_h4
+    n_tested <- cluster$n_tested
+    added <- character()
+    n_rejected <- 0
+
+    for (i in seq_len(nrow(cluster_candidates))) {
+      if (cluster_candidates$study[i] %in% member_studies) next
+
+      candidate_pairs <- h4_matrix[cluster_candidates$unique_study_id[i], c(members, added)]
+      new_n_h4 <- n_h4 + sum(candidate_pairs, na.rm = TRUE)
+      new_n_tested <- n_tested + sum(!is.na(candidate_pairs))
+      if (new_n_h4 / new_n_tested < min(cluster$connectedness, rescue_min_connectedness)) {
+        n_rejected <- n_rejected + 1
+        next
+      }
+
+      n_h4 <- new_n_h4
+      n_tested <- new_n_tested
+      added <- c(added, cluster_candidates$unique_study_id[i])
+      member_studies <- c(member_studies, cluster_candidates$study[i])
+    }
+
+    return(list(
+      studies = dplyr::tibble(unique_study_id = added, component = cluster$component, rescue_type = "satellite"),
+      log = data.frame(
+        component = cluster$component,
+        rescue_type = "satellite",
+        baseline_size = cluster$size,
+        final_size = cluster$size + length(added),
+        baseline_connectedness = cluster$connectedness,
+        final_connectedness = n_h4 / n_tested,
+        n_added = length(added),
+        n_rejected = n_rejected
+      )
+    ))
+  })
+
+  # New groups, from the low-power studies that joined no cluster. A group's links to anything else don't matter.
+  # Untested pairs count against a group, so its connectedness is over all possible pairs
+  satellite_studies <- unlist(lapply(satellites, function(satellite) satellite$studies$unique_study_id))
+  leftover_studies <- setdiff(h4_studies$unique_study_id[h4_studies$low_power], satellite_studies)
+  leftover_pairs <- tested_pairs |>
+    dplyr::filter(unique_study_a %in% leftover_studies & unique_study_b %in% leftover_studies)
+  leftover_graph <- leftover_pairs |>
+    dplyr::filter(is_h4) |>
+    dplyr::select(unique_study_a, unique_study_b) |>
+    igraph::graph_from_data_frame(directed = FALSE)
+  leftover_membership <- igraph::components(leftover_graph)$membership
+  leftover_studies <- data.frame(
+    unique_study_id = as.character(names(leftover_membership)),
+    component = as.integer(leftover_membership)
+  ) |>
+    dplyr::inner_join(dplyr::select(h4_studies, unique_study_id, study), by = "unique_study_id")
+
+  new_groups <- leftover_studies |>
+    dplyr::group_by(component) |>
+    dplyr::summarise(size = dplyr::n(), no_repeated_study = !anyDuplicated(study)) |>
+    dplyr::filter(no_repeated_study & size >= rescue_min_group_size)
+
+  new_groups <- leftover_pairs |>
+    dplyr::mutate(
+      component = leftover_studies$component[match(unique_study_a, leftover_studies$unique_study_id)],
+      component_b = leftover_studies$component[match(unique_study_b, leftover_studies$unique_study_id)]
+    ) |>
+    dplyr::filter(component == component_b & component %in% new_groups$component) |>
+    dplyr::group_by(component) |>
+    dplyr::summarise(n_h4 = sum(is_h4), n_tested = dplyr::n()) |>
+    dplyr::inner_join(new_groups, by = "component") |>
+    dplyr::filter(n_h4 / choose(size, 2) >= rescue_min_connectedness) |>
+    dplyr::mutate(new_component = max(0L, coloc_groups$component) + dplyr::row_number())
+
+  new_group_studies <- leftover_studies |>
+    dplyr::inner_join(dplyr::select(new_groups, component, new_component), by = "component") |>
+    dplyr::transmute(unique_study_id, component = new_component, rescue_type = "new_group")
+
+  new_group_log <- new_groups |>
+    dplyr::transmute(
+      component = new_component,
+      rescue_type = "new_group",
+      baseline_size = 0L,
+      final_size = size,
+      baseline_connectedness = NA_real_,
+      final_connectedness = n_h4 / n_tested,
+      n_added = size,
+      n_rejected = 0
+    )
+
+  return(list(
+    coloc_groups = dplyr::bind_rows(coloc_groups, new_group_studies, lapply(satellites, `[[`, "studies")),
+    raw_h4_components = raw_h4_components,
+    rescue_log = dplyr::bind_rows(new_group_log, lapply(satellites, `[[`, "log"))
   ))
 }
 
@@ -529,8 +749,11 @@ find_snp_and_connectedness_per_cluster <- function(
   components <- unique(coloc_groups$component)
   snp_and_connectedness_per_cluster <- lapply(components, function(component) {
     group_studies <- coloc_groups$unique_study_id[coloc_groups$component == component]
+    snp_studies <- coloc_groups$unique_study_id[
+      coloc_groups$component == component & coloc_groups$rescue_type != "satellite"
+    ]
 
-    all_lbf_vectors <- lapply(group_studies, function(study_id) {
+    all_lbf_vectors <- lapply(snp_studies, function(study_id) {
       return(studies_to_colocalise[[study_id]])
     })
     all_lbf_vectors <- all_lbf_vectors[!sapply(all_lbf_vectors, is.null)]
@@ -587,7 +810,8 @@ empty_clustered_groups <- function() {
     ld_block = character(),
     snp = character(),
     h4_connectedness = numeric(),
-    h3_connectedness = numeric()
+    h3_connectedness = numeric(),
+    rescue_type = character()
   ))
 }
 

@@ -38,6 +38,37 @@ rs_from_table <- function(tab) {
   ))
 }
 
+# Genetic colocalisation support of each T-I pair row (target, trait_gpmap) from one set of clusters.
+#
+# clusters: one row per clustered credible set, with study, coloc_group_id, gene and cis_trans.
+#
+# Returns one row per row of ti_pairs:
+#   GC_support: the trait and a QTL of the target gene are in the same coloc group
+#   trans_only_support: as GC_support, but every QTL of the target gene in those groups is trans
+cluster_tier_support <- function(ti_pairs, clusters) {
+  trait_groups <- clusters |>
+    dplyr::filter(study %in% ti_pairs$trait_gpmap) |>
+    dplyr::distinct(trait_gpmap = study, coloc_group_id)
+  target_groups <- clusters |>
+    dplyr::filter(gene %in% ti_pairs$target & coloc_group_id %in% trait_groups$coloc_group_id) |>
+    dplyr::group_by(target = gene, coloc_group_id) |>
+    dplyr::summarise(trans_only = all(cis_trans %in% "trans"), .groups = "drop")
+
+  supported <- trait_groups |>
+    dplyr::inner_join(target_groups, by = "coloc_group_id", relationship = "many-to-many") |>
+    dplyr::group_by(target, trait_gpmap) |>
+    dplyr::summarise(trans_only = all(trans_only), .groups = "drop")
+
+  row_match <- match(
+    paste(ti_pairs$target, ti_pairs$trait_gpmap, sep = ":"),
+    paste(supported$target, supported$trait_gpmap, sep = ":")
+  )
+  return(data.frame(
+    GC_support = !is.na(row_match),
+    trans_only_support = supported$trans_only[row_match] %in% TRUE
+  ))
+}
+
 # Write the numbers behind a Figure 6 panel (legend n values / Source Data) to
 # <analysis_dir>/<name><trans_suffix>.tsv
 write_panel_table <- function(df, name, analysis_dir, trans_suffix = "") {

@@ -221,7 +221,7 @@ ti_pairs_unique <- ti_pairs_unique |> dplyr::left_join(gpmap_support_preinfomap,
 
 T-I pairs with genetic support available across: \
 1. Coloc pairs \
-2. Coloc H4<0.8 groups pre infomap cluster assignement
+2. H4 graph after p-value cut (pre-infomap): groups linked by H4>0.8 where both studies pass the p-value cut, before infomap cluster assignment
 3. Infomap assigned (and pruned) coloc groups \
 
 ```{r genetic-support, fig.width=5, fig.height=4}
@@ -237,7 +237,7 @@ summary_gcsupport <- ti_pairs_unique[,c("ti_uid", "combined_max_phase", "GC_supp
 
 set_names = c("gpmap_support" = "GPMAP coloc clusters",
               "GC_support_colocpairs" = "Coloc pairs (H4>0.8)", 
-              "GC_support_preinfomap" = "Coloc clusters (pre infomap cluster assignment and pruning)")
+              "GC_support_preinfomap" = "H4 graph after p-value cut (pre-infomap)")
 
 summary_gcsupport |> 
   ggplot(aes(x = per_supported, y = combined_max_phase, group = source, colour = source)) +
@@ -322,7 +322,7 @@ rel_success <- do.call("rbind", lapply(sources, FUN = function(x){
 })) |> na.exclude()
 
 set_names_short = c("gpmap_support" = "GPMAP support",
-                    "GC_support_preinfomap" = "Pre-clustering support",
+                    "GC_support_preinfomap" = "H4 graph after p-value cut (pre-infomap)",
                     "GC_support_colocpairs" = "Coloc pairs support")
 
 # Figure 6h numbers. Comparison group for each tier = phase I+ pairs with neither that
@@ -408,5 +408,148 @@ rel_success_qtls |>
         axis.text = element_text(size = 10),
         axis.line = element_line(colour = "grey"),
         legend.position = "none") +
+  labs(x = "Relative success", y = "")
+```
+
+## Low-power rescue tiers
+
+The clustering step cuts every H4>0.8 link where either study has a min P above ~1.24e-7, then adds back low-power studies in two ways, tagged in `rescue_type`: \
+- `new_group`: groups of low-power studies that nearly all colocalise become new clusters \
+- `satellite`: low-power studies that colocalise with most of an existing cluster join it \
+
+These tiers compare the final clusters with and without each kind of rescued study (`none` is the clustering before the rescue), and the raw H4 graph, without the p-value cut. Needs results clustered with the rescue, and `coloc_clustered_results_raw_h4.tsv.gz` (from `00_build_preinfomap_clusters.R --graph raw_h4`).
+
+```{r rescue-tier-files}
+raw_h4_file <- file.path(versioned_results_dir, "coloc_clustered_results_raw_h4.tsv.gz")
+clustered_file <- file.path(versioned_results_dir, "coloc_clustered_results.tsv.gz")
+has_rescue_tiers <- file.exists(raw_h4_file) &&
+  "rescue_type" %in% names(data.table::fread(clustered_file, nrows = 0))
+if (!has_rescue_tiers) {
+  cat("No raw H4 clusters or rescue_type in", versioned_results_dir, "so this section is skipped")
+}
+```
+
+```{r rescue-tier-support, eval=has_rescue_tiers}
+extraction_cis_trans <- data.table::fread(
+  file.path(versioned_results_dir, "study_extractions.tsv.gz"),
+  select = c("unique_study_id", "cis_trans")
+)
+study_genes <- data.table::fread(
+  file.path(versioned_results_dir, "studies_processed.tsv.gz"),
+  select = c("study_name", "gene")
+)
+add_cis_trans <- function(clusters) {
+  clusters$cis_trans <- extraction_cis_trans$cis_trans[
+    match(clusters$unique_study_id, extraction_cis_trans$unique_study_id)
+  ]
+  return(clusters)
+}
+
+# The vectorised support has to agree with the pull_ti_preinfomap() loop above before it is used on the new tiers
+preinfomap_check <- cluster_tier_support(ti_pairs, add_cis_trans(pre_infomap_clusters))
+stopifnot(identical(preinfomap_check$GC_support, gc_support_preinfomap$GC_support_preinfomap))
+
+final_clusters <- data.table::fread(clustered_file) |>
+  dplyr::mutate(study = sub("_EUR.*", "", unique_study_id)) |>
+  dplyr::left_join(study_genes, by = c("study" = "study_name"))
+
+tier_clusters <- list(
+  raw_h4 = data.table::fread(raw_h4_file),
+  final_none = dplyr::filter(final_clusters, rescue_type == "none"),
+  final_plus_new_groups = dplyr::filter(final_clusters, rescue_type %in% c("none", "new_group")),
+  final_plus_satellite = dplyr::filter(final_clusters, rescue_type %in% c("none", "satellite")),
+  final_plus_both = final_clusters
+)
+tier_names <- c(raw_h4 = "Raw H4 graph (no p-value cut)",
+                final_none = "Final clusters, no rescue",
+                final_plus_new_groups = "Final clusters + new groups",
+                final_plus_satellite = "Final clusters + satellites",
+                final_plus_both = "Final clusters + both")
+
+# One row per T-I pair and tier. As in cis_support, a pair is only trans_only if no trait gives it cis support
+tier_support <- lapply(names(tier_clusters), function(tier) {
+  clusters <- add_cis_trans(tier_clusters[[tier]])
+  if (exists("studies_out")) clusters <- dplyr::filter(clusters, !(study %in% studies_out))
+  if (!include_trans) clusters <- dplyr::filter(clusters, !(cis_trans %in% "trans"))
+
+  cbind(ti_uid = ti_pairs$ti_uid, cluster_tier_support(ti_pairs, clusters)) |>
+    dplyr::group_by(ti_uid) |>
+    dplyr::summarise(
+      support = any(GC_support),
+      cis_support = any(GC_support & !trans_only_support),
+      trans_only_support = support & !cis_support
+    ) |>
+    dplyr::mutate(tier = tier, .before = ti_uid)
+}) |>
+  dplyr::bind_rows() |>
+  dplyr::inner_join(dplyr::select(ti_pairs_unique, ti_uid, combined_max_phase, succ, gpmap_support), by = "ti_uid")
+
+# final_none should be close to the API's gpmap_support (which has no variants without an annotation)
+final_none <- dplyr::filter(tier_support, tier == "final_none")
+table(final_none = final_none$support, gpmap_support = final_none$gpmap_support)
+```
+
+```{r rescue-tier-by-phase, fig.width=6, fig.height=5, eval=has_rescue_tiers}
+summary_rescue_tiers <- tier_support |>
+  dplyr::group_by(combined_max_phase, tier) |>
+  dplyr::summarise(total = dplyr::n(), supported = sum(support), trans_only_supported = sum(trans_only_support)) |>
+  dplyr::ungroup() |>
+  dplyr::mutate(
+    label = factor(tier_names[tier], levels = tier_names),
+    combined_max_phase = factor(combined_max_phase, levels = rev(c("Preclinical","Phase I","Phase II","Phase III","Launched"))),
+    per_supported = (supported/total) * 100,
+    CI_lower = binom::binom.confint(x = supported, n = total, methods = "wilson")[,"lower"] * 100,
+    CI_upper = binom::binom.confint(x = supported, n = total, methods = "wilson")[,"upper"] * 100)
+
+write_panel_table(
+  summary_rescue_tiers |>
+    dplyr::select(combined_max_phase, tier, label, supported, trans_only_supported, total, per_supported, CI_lower, CI_upper),
+  "fig6i_pgc_by_cluster_tier", analysis_dir, trans_suffix
+)
+
+summary_rescue_tiers |>
+  ggplot(aes(x = per_supported, y = combined_max_phase, group = label, colour = label)) +
+  geom_point(position = position_dodge(width = 0.6), size = 3) +
+  geom_errorbar(aes(xmin = CI_lower, xmax = CI_upper), width = 0, lwd = 1,
+                position = position_dodge(width = 0.6)) +
+  geom_hline(yintercept = c(0.5,1.5,2.5,3.5,4.5,5.5), col = "grey") +
+  theme_minimal() +
+  theme(legend.position = "bottom",
+        panel.grid = element_blank(),
+        axis.text = element_text(size = 10)) +
+  labs(x = "Genetic support (%)", y = "", colour = "") +
+  guides(colour = guide_legend(nrow = 3))
+```
+
+Relative success of each tier, split into pairs with any cis support and pairs supported by trans QTLs only. As in figure 6h, the comparison group is the phase I+ pairs with neither that tier's support nor GPMAP support; it is the same for the three rows of a tier.
+
+```{r rescue-tier-relative-success, fig.width=7, fig.height=4, eval=has_rescue_tiers}
+rel_success_rescue_tiers <- tidyr::expand_grid(
+  tier = names(tier_names),
+  evidence = c("support", "cis_support", "trans_only_support")
+) |>
+  purrr::pmap(function(tier, evidence) {
+    dat <- tier_support[tier_support$tier == tier & tier_support$combined_max_phase != "Preclinical", ]
+    dat <- dat[dat[[evidence]] | (!dat$support & !dat$gpmap_support), ]
+    cbind(data.frame(tier = tier, evidence = evidence), rs_from_table(table(dat[[evidence]], dat$succ)))
+  }) |>
+  dplyr::bind_rows() |>
+  dplyr::mutate(label = factor(tier_names[tier], levels = rev(tier_names)), .after = tier)
+
+write_panel_table(rel_success_rescue_tiers, "fig6j_rs_by_cluster_tier", analysis_dir, trans_suffix)
+
+rel_success_rescue_tiers |>
+  dplyr::filter(!is.na(RS)) |>
+  ggplot(aes(x = RS, y = label, colour = evidence)) +
+  geom_point(position = position_dodge(width = 0.6), size = 3) +
+  geom_vline(xintercept = 1, colour = "grey", lty = 2) +
+  geom_errorbar(aes(xmin = CI_lower, xmax = CI_upper), width = 0, lwd = 1, position = position_dodge(width = 0.6)) +
+  scale_colour_manual(name = "", values = c("support" = "tomato", "cis_support" = "steelblue", "trans_only_support" = "orange"),
+                      labels = c("support" = "All support", "cis_support" = "Any cis", "trans_only_support" = "Trans only")) +
+  theme_minimal() +
+  theme(panel.grid = element_blank(),
+        axis.text = element_text(size = 10),
+        axis.line = element_line(colour = "grey"),
+        legend.position = "bottom") +
   labs(x = "Relative success", y = "")
 ```

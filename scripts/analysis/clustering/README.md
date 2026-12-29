@@ -51,11 +51,13 @@ ti_pairs/
 
 | Script | Cadence | Purpose |
 |--------|---------|---------|
-| `00_build_preinfomap_clusters.R` | Once per results version | Build `coloc_clustered_results_no_pruning.tsv.gz` (read by 03) from the components of each LD block's `unpruned_graph` in `igraph_clustered_results.rds` |
+| `00_build_preinfomap_clusters.R` | Once per results version, with each `--graph` | Build pre-infomap clusters (read by 03) from the components of each LD block's H4 graph in `igraph_clustered_results.rds`. `--graph unpruned` (default) writes `coloc_clustered_results_no_pruning.tsv.gz` from `unpruned_graph`, which is the graph *after* the p-value cut (both studies at min P <= ~1.24e-7), so not every H4 >= 0.8 pair. `--graph raw_h4` writes `coloc_clustered_results_raw_h4.tsv.gz` from every H4 >= 0.8 pair, and needs blocks clustered with the low-power rescue. |
 | `01_extracting_ti_pairs.R` | Once (or when trait–MeSH matching changes) | Build `target-indicationpairs_gpmapevidence.tsv` |
 | `02_gpmap_support_for_ti_pairs.Rmd` | Re-run when clusters / results version change | Score GC support; write `GPMAP_T-Ipairs_*.tsv`. `recompute_cache` controls derived caches; `recompute_api_cache` controls the slow `gpmapr::trait()` pulls (defaults to `recompute_cache`); `include_trans = FALSE` drops trans QTL markers (API results and pairwise colocs) and writes `*_notrans` outputs. `api` selects the gpmapr API: `"local"` (localhost:8000) or `"production"` (public API, 1.0.0 data; also the source of gene pleiotropy scores). |
-| `03_ti_pair_validation_of_coloc.Rmd` | Re-run per clustering comparison | Compare pairwise / pre-infomap / final clusters. `recompute_cache` controls `tipairs_preinfomap[<suffix>].rda`; `include_trans` must match 02 (FALSE also drops trans studies from the pre-infomap clusters). |
+| `03_ti_pair_validation_of_coloc.Rmd` | Re-run per clustering comparison | Compare pairwise / pre-infomap / final clusters. `recompute_cache` controls `tipairs_preinfomap[<suffix>].rda`; `include_trans` must match 02 (FALSE also drops trans studies from the pre-infomap clusters). The last section compares the low-power rescue tiers (`rescue_type`) and the raw H4 graph; it is skipped for results without them, e.g. 1.0.0. |
 | `04_pull_truth_links.R` | After 02+03 | Write `tipairs_launched_truthset[<suffix>].tsv`. Pass `--include_trans FALSE` for the no-trans set. |
+| `05_summarise_cluster_rescue.R` | Once per results version | Summarise what the low-power rescue added: `cluster_rescue_summary_{new_groups,satellites,composition}.tsv` |
+| `06_benchmark_rescue_cutoffs.R` | When reconsidering the rescue's cutoffs | Read-only: rerun the rescue on the existing clusters with other cutoffs, and compare connectedness, trait coverage and T-I support (cis and trans, with and without ongoing trials, and by cis pleiotropy of the target). ~15 min on 64 cores. |
 
 ### Clustering method comparison
 
@@ -78,6 +80,7 @@ pigz -dc $RESULTS_DIR/current/coloc_pairwise_results.tsv.gz |
   $TI_PAIRS_DATA_DIR/gpmap_indications_ids.txt - > $TI_PAIRS_DATA_DIR/coloc_pairwise_indications.txt
 
 Rscript 00_build_preinfomap_clusters.R --results_version current
+Rscript 00_build_preinfomap_clusters.R --results_version current --graph raw_h4
 
 Rscript 01_extracting_ti_pairs.R --results_version 1.0.0
 

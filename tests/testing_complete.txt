@@ -1,2 +1,2 @@
-SUCCESS: All tests passed on branch: feature/common-rare-gwas-ingestion
-Tested commit: 23b6a7132f905502d7ec9acb20d9045052a15b67
+SUCCESS: All tests passed on branch: feature/improved-low-power-clustering
+Tested commit: 0ca4258e201756a1cbba759c7b7895a1fe77e077

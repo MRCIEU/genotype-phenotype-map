@@ -957,7 +957,7 @@ load_data_into_ld_db <- function(ld_conn, studies_db, all_relevant_snps) {
   all_relevant_snps <- all_relevant_snps$association_snps[variant_type == variant_types$common]
   relevant_ld_blocks <- unique(studies_db$study_extractions$data$ld_block)
 
-  ld_data <- parallel::mclapply(relevant_ld_blocks, mc.cores = 5, \(relevant_ld_block) {
+  ld_data <- parallel::mclapply(relevant_ld_blocks, mc.cores = 20, \(relevant_ld_block) {
     gc()
     return(tryCatch(
       {
@@ -1091,7 +1091,12 @@ load_data_into_associations_db <- function(
 
   specific_associations <- lapply(seq_along(ld_block_batches), function(batch_number) {
     message("Extracting associations for LD block batch ", batch_number, " of ", length(ld_block_batches))
-    associations <- parallel::mclapply(ld_block_batches[[batch_number]], mc.cores = 15, \(current_ld_block) {
+    # Largest LD blocks first, each given to the next free worker, so none are left waiting on a large block at the end
+    ld_blocks <- ld_block_batches[[batch_number]]
+    imputed_studies_files <- vapply(ld_blocks, \(ld_block) ld_block_file_paths(ld_block)$imputed_studies, character(1))
+    largest_first <- order(file.size(imputed_studies_files), decreasing = TRUE)
+    ld_blocks <- ld_blocks[largest_first]
+    associations <- parallel::mclapply(ld_blocks, mc.cores = 24, mc.preschedule = FALSE, \(current_ld_block) {
       gc()
       relevant_snps <- relevant_snps_per_ld_block[[current_ld_block]]
       study_extractions_snps <- all_relevant_snps$study_extractions_snps[
@@ -1114,6 +1119,8 @@ load_data_into_associations_db <- function(
       )
       return(associations)
     })
+    # Back in LD block order, as the first row is kept when a SNP was extracted from two LD blocks
+    associations[largest_first] <- associations
 
     associations <- associations[!sapply(associations, is.null)]
     associations <- data.table::rbindlist(associations, fill = TRUE)

@@ -2842,4 +2842,53 @@ trim_rare_half_files <- function(
 }
 
 
+# One-off (Dec 2026): 25 az_exwas proteins, whose names are not one Ensembl gene symbol (complexes such as FUT3_FUT5,
+# and names such as NTproBNP), all had FAM172A as their gene in studies_processed.tsv.gz. They get the gene that UKB-PPP
+# has for the same Olink assay, or its older symbol where the AZ results use that, as compile_results.R labels a rare
+# result cis when the two are equal. Rerun compile_results.R and create_db_from_results.R for the version afterwards.
+# The original is kept as studies_processed_pre_az_gene_fix.tsv.gz.
+fix_az_exwas_protein_genes <- function(version_results_dir, dry_run = TRUE) {
+  correct_genes <- c(
+    "ukb-wes-az-00012120" = "FUT3", "ukb-wes-az-00012169" = "AMY1A", "ukb-wes-az-00012250" = "C10orf99",
+    "ukb-wes-az-00012421" = "IL12A", "ukb-wes-az-00012651" = "C6orf58", "ukb-wes-az-00012662" = "LGALS7",
+    "ukb-wes-az-00012803" = "C1orf56", "ukb-wes-az-00012824" = "MICA", "ukb-wes-az-00012906" = "MYLPF",
+    "ukb-wes-az-00013036" = "NPPB", "ukb-wes-az-00013098" = "PALM2AKAP2", "ukb-wes-az-00013514" = "C1orf116",
+    "ukb-wes-az-00013569" = "C17orf49", "ukb-wes-az-00013727" = "SPACA5", "ukb-wes-az-00013994" = "BOLA2",
+    "ukb-wes-az-00014119" = "WARS", "ukb-wes-az-00014434" = "CERT1", "ukb-wes-az-00014451" = "CGB3",
+    "ukb-wes-az-00014481" = "CKMT1A", "ukb-wes-az-00014636" = "CTAG1A", "ukb-wes-az-00014727" = "DEFA1",
+    "ukb-wes-az-00014728" = "DEFB103A", "ukb-wes-az-00014729" = "DEFB104A", "ukb-wes-az-00014734" = "DEFB4A",
+    "ukb-wes-az-00014817" = "EBI3"
+  )
+  studies_processed_file <- file.path(version_results_dir, "studies_processed.tsv.gz")
+  backup_file <- file.path(version_results_dir, "studies_processed_pre_az_gene_fix.tsv.gz")
+  patched_file <- file.path(version_results_dir, "studies_processed_patched.tsv.gz")
+
+  studies_processed <- vroom::vroom(
+    studies_processed_file,
+    delim = "\t",
+    col_types = vroom::cols(.default = "c"),
+    na = character(),
+    quote = "",
+    trim_ws = FALSE,
+    show_col_types = FALSE
+  )
+  to_fix <- which(studies_processed$study_name %in% names(correct_genes) & studies_processed$gene == "FAM172A")
+  new_genes <- unname(correct_genes[studies_processed$study_name[to_fix]])
+  message(glue::glue("{ifelse(dry_run, 'Dry run: would fix', 'Fixing')} {length(to_fix)} genes"))
+  print(dplyr::tibble(trait_name = studies_processed$trait_name[to_fix], new_gene = new_genes), n = Inf)
+  if (dry_run || length(to_fix) == 0) {
+    return(invisible(NULL))
+  }
+
+  studies_processed$gene[to_fix] <- new_genes
+  vroom::vroom_write(studies_processed, patched_file, delim = "\t", quote = "none", escape = "none", na = "NA")
+  if (!file.exists(backup_file)) {
+    file.copy(studies_processed_file, backup_file, copy.date = TRUE)
+  }
+  file.rename(patched_file, studies_processed_file)
+  message(glue::glue("Fixed {studies_processed_file} (original kept as {backup_file})"))
+  return(invisible(NULL))
+}
+
+
 dedupe_studies_processed()

@@ -75,11 +75,15 @@ main <- function() {
     block_list <- vroom::vroom(args$block_list, show_col_types = FALSE)
   }
 
+  blocked_coloc_results <- NULL
   if (!is.null(block_list) && nrow(block_list) > 0) {
-    cis_trans_a <- finemapped_studies$cis_trans[match(coloc_results$study_a, finemapped_studies$study)]
-    cis_trans_b <- finemapped_studies$cis_trans[match(coloc_results$study_b, finemapped_studies$study)]
+    # Blocked per credible set, as a study can have both cis and trans ones in an LD block
+    finemapped_ids <- finemapped_studies$unique_study_id
+    cis_trans_a <- finemapped_studies$cis_trans[match(coloc_results$unique_study_a, finemapped_ids)]
+    cis_trans_b <- finemapped_studies$cis_trans[match(coloc_results$unique_study_b, finemapped_ids)]
     blocked_pair <- is_study_blocked(block_list, coloc_results$study_a, cis_trans_a) |
       is_study_blocked(block_list, coloc_results$study_b, cis_trans_b)
+    blocked_coloc_results <- coloc_results |> dplyr::filter(blocked_pair)
     coloc_results <- coloc_results |> dplyr::filter(!blocked_pair)
 
     blocked <- is_study_blocked(block_list, finemapped_studies$study, finemapped_studies$cis_trans)
@@ -107,7 +111,8 @@ main <- function() {
     ld_block = args$ld_block,
     output_paths = paths,
     h4_threshold = h4_threshold,
-    start_time = start_time
+    start_time = start_time,
+    blocked_coloc_results = blocked_coloc_results
   )
 
   vroom::vroom_write(data.frame(), args$completed_output_file)
@@ -120,7 +125,8 @@ run_post_coloc_clustering <- function(
   ld_block,
   output_paths,
   h4_threshold = posterior_prob_h4_threshold,
-  start_time = Sys.time()
+  start_time = Sys.time(),
+  blocked_coloc_results = NULL
 ) {
   can_cluster <- nrow(coloc_results) > 0 && "unique_study_a" %in% colnames(coloc_results)
 
@@ -214,7 +220,8 @@ run_post_coloc_clustering <- function(
     )
   }
 
-  vroom::vroom_write(coloc_results, output_paths$coloc_pairwise)
+  # The pairwise file is shared by every version, so the blocked pairs, which other versions need, are kept in it
+  vroom::vroom_write(dplyr::bind_rows(coloc_results, blocked_coloc_results), output_paths$coloc_pairwise)
   vroom::vroom_write(clustered_results$groups, output_paths$clustered)
 
   return(coloc_results)

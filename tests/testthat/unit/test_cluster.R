@@ -476,6 +476,44 @@ test_that("cluster: --block_list removes pairs with blocked studies", {
   block_list_paths <- ld_block_file_paths(fixture_block, block_list = block_list_file)
   expect_equal(basename(block_list_paths$clustered), "clustered_results_unit.tsv.gz")
   expect_equal(read_clusters(block_list_paths)$unique_study_id, c("s1", "s2"))
+
+  # the pairwise file is shared with the versions that do not block the study
+  pairs <- read_tsv(paths$coloc_pairwise)
+  expect_equal(nrow(pairs), 3)
+  expect_equal(sum(pairs$study_a == "blocked_study" | pairs$study_b == "blocked_study"), 2)
+})
+
+test_that("cluster: --block_list blocks a study's trans credible set but keeps its cis one in the same block", {
+  paths <- local_block()
+  strong <- paste0("s", 1:4)
+  # qtl_2 is low-power, so would join s1-s4 as a satellite if its pairs were kept
+  studies <- make_studies(
+    c(strong, "qtl_1", "qtl_2", "c1", "c2"),
+    c(strong, "qtl", "qtl", "c1", "c2"),
+    min_p = c(rep(1e-10, 5), low_power_p, 1e-10, 1e-10)
+  )
+  pairs <- dplyr::bind_rows(
+    clique_pairs(strong),
+    clique_pairs(c("qtl_1", "c1", "c2")),
+    satellite_pairs("qtl_2", strong)
+  )
+  write_cluster_inputs(studies, pairs)
+  finemapped <- read_tsv(paths$finemapped_studies) |>
+    dplyr::mutate(cis_trans = dplyr::case_when(
+      unique_study_id == "qtl_1" ~ "cis",
+      unique_study_id == "qtl_2" ~ "trans"
+    ))
+  write_index(finemapped, "finemapped")
+  block_list_file <- file.path(pipeline_metadata_dir, "unit_block_list.csv")
+  vroom::vroom_write(data.frame(id_pattern = "qtl", cis_trans = "trans"), block_list_file, delim = ",")
+
+  result <- run_cluster(paths, "--block_list", block_list_file)
+  expect_step_succeeded(result, paths$clustering_complete)
+
+  clusters <- read_clusters(ld_block_file_paths(fixture_block, block_list = block_list_file))
+  expect_equal(clusters$unique_study_id, sort(c(strong, "qtl_1", "c1", "c2")))
+  expect_equal(component_of(clusters, "qtl_1"), component_of(clusters, "c1"))
+  expect_equal(nrow(read_tsv(paths$coloc_pairwise)), nrow(pairs))
 })
 
 test_that("cluster: a block with no coloc results writes an empty clustered file", {

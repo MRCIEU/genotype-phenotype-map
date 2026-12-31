@@ -157,6 +157,86 @@ test_that("create_db: associations have no missing values", {
   }
 })
 
+test_that("create_db: associations match each study's file, whatever its column order or if one is cut short", {
+  read_associations <- function(scenario_dir) {
+    studies <- db_query(db_path(scenario_dir, "studies"), "SELECT id AS study_id, study_name FROM studies")
+    variants <- db_query(
+      db_path(scenario_dir, "studies"),
+      "SELECT id AS variant_id, snp, flipped FROM variant_annotations"
+    )
+    full_db <- db_path(scenario_dir, "associations_full")
+    full_tables <- db_query(full_db, "SELECT associations_table_name FROM associations_metadata")[[1]]
+    general <- lapply(full_tables, \(table) db_query(full_db, glue::glue("SELECT * FROM {table}")))
+    specific <- db_query(db_path(scenario_dir, "associations_specific"), "SELECT * FROM associations")
+    return(lapply(list(general = dplyr::bind_rows(general), specific = specific), function(associations) {
+      return(associations |>
+        dplyr::inner_join(studies, by = "study_id") |>
+        dplyr::inner_join(variants, by = "variant_id") |>
+        dplyr::arrange(study_name, snp))
+    }))
+  }
+  baseline <- read_associations(baseline_dir)
+
+  # the imputed files of every study, and the standardised files of the rare ones
+  files <- list.files(extracted_study_dir, recursive = TRUE, full.names = TRUE, pattern = "^EUR_1_.*gz$")
+  files <- files[basename(dirname(files)) == "imputed" | grepl("/ukb-wes-bm-[^/]*/standardised/", files)]
+  file_rows <- lapply(files, function(file) {
+    rows <- read_tsv(file, altrep = FALSE)
+    if (!"IMPUTED" %in% names(rows)) rows$IMPUTED <- FALSE
+    rows$study_name <- basename(dirname(dirname(file)))
+    return(dplyr::select(rows, study_name, SNP, BETA, SE, P, EAF, IMPUTED))
+  }) |> dplyr::bind_rows()
+
+  for (associations in baseline) {
+    expected <- dplyr::inner_join(associations, file_rows, by = c("study_name", "snp" = "SNP"))
+    expect_equal(nrow(expected), nrow(associations))
+    expect_equal(expected$beta, ifelse(expected$flipped, -expected$BETA, expected$BETA), tolerance = 1e-6)
+    expect_equal(expected$eaf, ifelse(expected$flipped, 1 - expected$EAF, expected$EAF), tolerance = 1e-6)
+    expect_equal(expected$se, expected$SE, tolerance = 1e-6)
+    expect_equal(expected$p, expected$P)
+    expect_equal(expected$imputed, expected$IMPUTED)
+  }
+
+  # every study with a value at a colocalising SNP is in the general DB
+  clustered <- read_tsv(file.path(baseline_dir, "coloc_clustered_results.tsv.gz"))
+  at_clustered_snps <- dplyr::filter(file_rows, SNP %in% clustered$snp & !is.na(BETA + SE + P + EAF))
+  expect_gt(nrow(at_clustered_snps), 0)
+  expect_equal(nrow(dplyr::anti_join(at_clustered_snps, baseline$general, by = c("study_name", "SNP" = "snp"))), 0)
+
+  # reordered columns in one LD block, and the first file of another LD block cut short after the SNPs it is needed for
+  reordered_files <- files[grepl("/qtl-GTEx-.*/imputed/", files)]
+  cut_file <- files[grepl("/imputed/EUR_1_2556224.tsv.gz", files)]
+  expect_equal(c(length(reordered_files), length(cut_file)), c(2, 1))
+  original_copies <- file.path(tempdir(), paste0("original_", seq_len(3), ".tsv.gz"))
+  file.copy(c(reordered_files, cut_file), original_copies, overwrite = TRUE)
+  withr::defer(file.copy(original_copies, c(reordered_files, cut_file), overwrite = TRUE))
+
+  first_columns <- c("SNP", "RSID")
+  for (i in seq_along(reordered_files)) {
+    read_tsv(reordered_files[i], col_types = vroom::cols(.default = "c"), altrep = FALSE) |>
+      dplyr::select(dplyr::all_of(first_columns[i]), P, dplyr::everything()) |>
+      vroom::vroom_write(reordered_files[i])
+  }
+  cut_file_size <- file.size(cut_file)
+  writeBin(readBin(cut_file, "raw", n = floor(cut_file_size * 0.9)), cut_file)
+
+  # one study is also taken out of the coloc group, so that SNP is no longer its own
+  other_study <- "ebi-a-GCST90028992"
+  scenario_dir <- prepare_results("reordered_and_cut_files", list(
+    coloc_clustered_results = \(results) dplyr::filter(results, !startsWith(unique_study_id, other_study))
+  ))
+  result <- run_create_db(scenario_dir)
+  expect_step_succeeded(result, file.path(scenario_dir, "create_dbs_done"))
+  could_not_stream <- grep("Could not stream", result$output, value = TRUE)
+  expect_equal(length(could_not_stream), 1)
+  expect_match(could_not_stream, "EUR/1/1730405-3355587", fixed = TRUE)
+  associations <- read_associations(scenario_dir)
+  expect_equal(associations$general, baseline$general)
+  still_specific <- dplyr::filter(baseline$specific, !(study_name == other_study & snp %in% clustered$snp))
+  expect_equal(nrow(still_specific), nrow(baseline$specific) - 1)
+  expect_equal(associations$specific, still_specific)
+})
+
 test_that("create_db: general associations are split into tables of whole variants, and staging is removed", {
   full_db <- db_path(baseline_dir, "associations_full")
   metadata <- db_query(full_db, "SELECT * FROM associations_metadata ORDER BY start_variant_id")

@@ -52,13 +52,15 @@ write_compile_inputs <- function(paths) {
   return(invisible(NULL))
 }
 
-#' Runs compile_results.R and returns its new studies_processed and traits_processed
+#' Runs compile_results.R and returns its new studies_processed, traits_processed, coloc pairs and rare results
 run_compile <- function(...) {
   out_dir <- file.path(results_dir, "compile")
   unlink(out_dir, recursive = TRUE)
   dir.create(out_dir, recursive = TRUE)
   studies_file <- file.path(out_dir, "studies_processed.tsv.gz")
   traits_file <- file.path(out_dir, "traits_processed.tsv.gz")
+  pairwise_file <- file.path(out_dir, "coloc_pairwise_results.tsv.gz")
+  rare_file <- file.path(out_dir, "rare_results.tsv.gz")
 
   result <- run_step(
     "compile_results.R",
@@ -68,14 +70,19 @@ run_compile <- function(...) {
     "--new_studies_processed_file", studies_file,
     "--new_traits_processed_file", traits_file,
     "--study_extractions_file", file.path(out_dir, "study_extractions.tsv.gz"),
-    "--coloc_pairwise_results_file", file.path(out_dir, "coloc_pairwise_results.tsv.gz"),
+    "--coloc_pairwise_results_file", pairwise_file,
     "--coloc_clustered_results_file", file.path(out_dir, "coloc_clustered_results.tsv.gz"),
-    "--rare_results_file", file.path(out_dir, "rare_results.tsv.gz"),
+    "--rare_results_file", rare_file,
     ...
   )
   # coloc_pairwise_results is the last file written
-  expect_step_succeeded(result, file.path(out_dir, "coloc_pairwise_results.tsv.gz"))
-  return(list(studies = read_tsv(studies_file), traits = read_tsv(traits_file)))
+  expect_step_succeeded(result, pairwise_file)
+  return(list(
+    studies = read_tsv(studies_file),
+    traits = read_tsv(traits_file),
+    pairwise = read_tsv(pairwise_file, delim = "\t"),
+    rare = read_tsv(rare_file, delim = "\t")
+  ))
 }
 
 test_that("compile: a blocked study's trait is kept while a rare study still uses it", {
@@ -92,6 +99,26 @@ test_that("compile: a blocked study's trait is kept while a rare study still use
   expect_setequal(compiled$studies$study_name, c("other", "rare-partner"))
   # create_db needs a trait for every study: studies.trait_id is NOT NULL
   expect_setequal(compiled$traits$study_name, c("other", "trait-owner"))
+  # the only pair is with trait-owner, which leaves a file with just the header
+  expect_equal(nrow(compiled$pairwise), 0)
+  expect_equal(names(compiled$pairwise), c("study_a", "study_b", "ld_block", "PP.H3.abf", "PP.H4.abf"))
+  expect_equal(nrow(compiled$rare), 1)
+})
+
+test_that("compile: the rare results of a blocked study are left out, and the pairs of the other studies kept", {
+  local_block()
+  block_list_file <- file.path(pipeline_metadata_dir, "default_block_list.csv")
+  vroom::vroom_write(
+    data.frame(id_pattern = c("^rare-partner$", "unus*"), cis_trans = NA), block_list_file,
+    delim = ","
+  )
+  write_compile_inputs(ld_block_file_paths(fixture_block, block_list = block_list_file))
+
+  compiled <- run_compile("--block_list", block_list_file)
+  expect_setequal(compiled$studies$study_name, c("other", "trait-owner"))
+  expect_equal(nrow(compiled$rare), 0)
+  expect_equal(compiled$pairwise$study_a, "other")
+  expect_equal(compiled$pairwise$study_b, "trait-owner")
 })
 
 test_that("compile: --allow_list keeps the trait of a released rare study when its owner isn't released", {

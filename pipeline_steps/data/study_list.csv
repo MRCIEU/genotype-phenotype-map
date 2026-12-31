@@ -13,6 +13,7 @@ chr*,gene_expression,brain_meta,besd,none,/local-scratch/data/hg38/BrainMeta-tra
 *,phenotype,az_exwas,tsv,none,/local-scratch/data/hg38/rare/azexwas/phenotype,EUR,GRCh38,1.5e-4,rare_exome,tsv,dense,TRUE,FALSE,
 *,gene_expression,gtex,besd,none,/local-scratch/data/hg38/GTEx-eQTL-v10,EUR,GRCh38,1.5e-4,common,json,dense,TRUE,FALSE,
 *,splice_variant,gtex,besd,gtex_sqtl,/local-scratch/data/hg38/GTEx-sQTL-v10,EUR,GRCh38,1.5e-4,common,json,dense,TRUE,FALSE,
+*,protein,gtex_pqtl,besd,none,/local-scratch/data/hg38/GTEx-pQTL,EUR,GRCh38,1.5e-4,common,json,dense,TRUE,FALSE,
 *,gene_expression,onek1k,besd,none,/local-scratch/data/hg38/onek1k,EUR,GRCh38,1.5e-4,common,json,dense,TRUE,FALSE,
 *,gene_expression,eqtlgen,besd,none,/local-scratch/data/hg38/eqtlgen,EUR,GRCh38,1.5e-4,common,json,dense,TRUE,FALSE,
 *,methylation,godmc,besd,methqtl,/local-scratch/data/hg38/godmc,EUR,GRCh38,1.5e-4,common,json,sparse,TRUE,FALSE,
@@ -25,6 +26,8 @@ trans*,splice_variant,interval,besd,interval_sqtl,/local-scratch/data/hg38/inter
 Liver-chr*,gene_expression,broadaway,besd,none,/local-scratch/data/hg38/Broadaway-eQTL,EUR,GRCh38,1.5e-4,common,json,dense,TRUE,FALSE,
 *,protein,western,besd,none,/local-scratch/data/hg38/Western-CSF-pQTL,EUR,GRCh38,1.5e-4,common,json,dense,FALSE,FALSE,
 ^skin-consortium-*,phenotype,skin_consortium,summary_stats,none,/local-scratch/data/hg38/skin-consortium,EUR,GRCh38,1.5e-4,common,csv,dense,TRUE,FALSE,
-^curated-*,phenotype,manual,summary_stats,none,/local-scratch/data/hg37/curated-gwas,EUR,GRCh37,1.5e-4,common,csv,dense,FALSE,TRUE,rare_wgs
-^curated-*,phenotype,manual,summary_stats,none,/local-scratch/data/hg38/curated-gwas,EUR,GRCh38,1.5e-4,common,csv,dense,FALSE,TRUE,rare_wgs
-^curated-*,phenotype,manual,ogquery,none,/local-scratch/data/opengwas/opengwasdb/stores/ogs-00011/,EUR,GRCh38,1.5e-4,common,csv,dense,FALSE,TRUE,rare_wgs
+^curated-*,phenotype,manual,summary_stats,none,/local-scratch/data/hg37/curated-gwas,EUR,GRCh37,1.5e-4,common,csv,dense,TRUE,TRUE,rare_wgs
+^curated-*,phenotype,manual,summary_stats,none,/local-scratch/data/hg38/curated-gwas,EUR,GRCh38,1.5e-4,common,csv,dense,TRUE,TRUE,rare_wgs
+^curated-*,phenotype,manual,ogquery,none,/local-scratch/data/opengwas/opengwasdb/stores/ogs-00011/,EUR,GRCh38,1.5e-4,common,csv,dense,TRUE,TRUE,rare_wgs
+^curated-*,phenotype,manual,summary_stats,none,/local-scratch/data/hg37/curated-gwas-2027,EUR,GRCh37,1.5e-4,common,csv,dense,FALSE,TRUE,rare_wgs
+^curated-*,phenotype,manual,summary_stats,none,/local-scratch/data/hg38/curated-gwas-2027,EUR,GRCh38,1.5e-4,common,csv,dense,FALSE,TRUE,rare_wgs

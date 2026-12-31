@@ -7,20 +7,26 @@ source("pipeline_steps/common_extraction_functions.R")
 options(scipen = 999)
 
 # ---- Edit this part for each source ----------------------------------------------------------------------------------
-# These values are for Western et al. (CSF proteins): see sources.md for the other sources.
+# These values are for the GTEx proteins: see sources.md for the other sources.
 
 # Column of the source that holds each field. CHR, BP, EA (effect allele), OA, BETA, SE and PROBE are needed, but
 # adapt_source can also make them. EAF, P, ENSG, GENE, PROBE_CHR, PROBE_BP and STRAND are used if the source has them.
 # Columns that only adapt_source needs can have any other name
 columns <- c(
-  CHR = "chromosome", BP = "base_pair_location", EA = "effect_allele", OA = "other_allele",
-  EAF = "effect_allele_frequency", BETA = "beta", SE = "standard_error", LOG10P = "neg_log_10_p_value"
+  VARIANT = "SNP", CHR = "CHR", BP = "BP", EA = "A1", N = "NMISS", BETA = "BETA", T_STATISTIC = "STAT",
+  GENE = "gene_name"
 )
 
 # Whatever the column names cannot express. dat is a data.table with the names above, dataset is the row of the
 # manifest. README.md has examples
 adapt_source <- function(dat, dataset) {
-  dat[, P := 10^-LOG10P]
+  dat[, c("REF", "ALT") := data.table::tstrsplit(VARIANT, "_", fixed = TRUE, keep = 3:4)]
+  dat[, OA := data.table::fifelse(EA == ALT, REF, ALT)]
+  dat[, SE := abs(BETA / T_STATISTIC)]
+  # The source's P has 4 digits, so close to 1 it cannot give back the SE
+  dat[, P := 2 * pt(-abs(T_STATISTIC), N - as.integer(dataset$model_parameters))]
+  proteins <- data.table::fread(dataset$protein_file, select = c("gene_name", "gene_id"))
+  dat[proteins, on = c(GENE = "gene_name"), PROBE := i.gene_id]
   return(dat)
 }
 

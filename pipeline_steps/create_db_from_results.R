@@ -662,7 +662,7 @@ create_wide_tables <- function(studies_conn) {
   # specific alteration of source_url for opengwas studies
   coloc_groups_wide <- DBI::dbGetQuery(
     studies_conn,
-    "SELECT coloc_groups_wide.source_url, coloc_groups_wide.study_id, studies.study_name
+    "SELECT DISTINCT coloc_groups_wide.source_url, coloc_groups_wide.study_id, studies.study_name
      FROM coloc_groups_wide
      JOIN studies ON coloc_groups_wide.study_id = studies.id"
   )
@@ -1078,6 +1078,14 @@ load_data_into_associations_db <- function(
   all_joined_snps <- dplyr::bind_rows(all_relevant_snps$association_snps, all_relevant_snps$study_extractions_snps)
   relevant_snps_per_ld_block <- split(all_joined_snps, all_joined_snps$ld_block)
 
+  # Prepared once here, as copying and joining all ~13M variants again for every LD block took several seconds each
+  variant_annotations_subset <- data.table::as.data.table(
+    studies_db$variant_annotations$data
+  )[snp %in% all_joined_snps$candidate_snp, .(snp, flipped, variant_id = id)]
+  data.table::setkey(variant_annotations_subset, snp)
+  studies_subset <- data.table::as.data.table(studies_db$studies$data)[, .(study_name, study_id = id)]
+  data.table::setkey(studies_subset, study_name)
+
   # General associations are too many to hold in memory at once, so each batch of LD blocks is appended to a
   # staging DB, which is then split into associations_N tables by variant_id. The staging DB is a separate file,
   # as DuckDB does not shrink a DB file after a table is dropped
@@ -1097,7 +1105,6 @@ load_data_into_associations_db <- function(
     largest_first <- order(file.size(imputed_studies_files), decreasing = TRUE)
     ld_blocks <- ld_blocks[largest_first]
     associations <- parallel::mclapply(ld_blocks, mc.cores = 24, mc.preschedule = FALSE, \(current_ld_block) {
-      gc()
       relevant_snps <- relevant_snps_per_ld_block[[current_ld_block]]
       study_extractions_snps <- all_relevant_snps$study_extractions_snps[
         all_relevant_snps$study_extractions_snps$ld_block == current_ld_block
@@ -1115,7 +1122,8 @@ load_data_into_associations_db <- function(
         current_ld_block,
         study_extractions_snps,
         association_snps,
-        studies_db
+        variant_annotations_subset,
+        studies_subset
       )
       return(associations)
     })
@@ -1192,12 +1200,31 @@ load_data_into_associations_db <- function(
   return()
 }
 
-extract_associations_for_ld_block <- function(ld_block, study_extractions_snps, association_snps, studies_db) {
-  variant_annotations_subset <- data.table::as.data.table(
-    studies_db$variant_annotations$data
-  )[, .(snp, flipped, variant_id = id)]
+extract_associations_for_ld_block <- function(
+  ld_block,
+  study_extractions_snps,
+  association_snps,
+  variant_annotations_subset,
+  studies_subset
+) {
+  files_per_stream <- 500
+  needed_cols <- c("SNP", "BETA", "SE", "P", "EAF", "IMPUTED")
 
-  studies_subset <- data.table::as.data.table(studies_db$studies$data)[, .(study_name, study_id = id)]
+  # Keeps the needed columns of the SNPs listed for every file ("snp") or for one file ("file_number snp").
+  # Columns are found from each file's header, as their order differs between files.
+  # Fails if a row is cut short or a file is missing
+  awk_program <- paste(
+    "BEGIN {num_needed = split(needed_cols, needed, \" \"); print \"file_number\", \"snp\", \"beta\", \"se\", \"p\",",
+    "\"eaf\", \"imputed\"}",
+    "NR == FNR {snps[$1]; next}",
+    "/(^|\\t)SNP(\\t|$)/ {file_number++; num_columns = NF; split(\"\", position);",
+    "for (i = 1; i <= NF; i++) position[$i] = i; next}",
+    "NF != num_columns {exit 1}",
+    "($position[\"SNP\"] in snps) || ((file_number \" \" $position[\"SNP\"]) in snps) {row = file_number;",
+    "for (i = 1; i <= num_needed; i++) {if (needed[i] in position) value = $position[needed[i]];",
+    "else value = needed[i] == \"IMPUTED\" ? \"FALSE\" : \"NA\"; row = row OFS value}; print row}",
+    "END {if (file_number != num_files) exit 1}"
+  )
 
   return(tryCatch(
     {
@@ -1211,14 +1238,14 @@ extract_associations_for_ld_block <- function(ld_block, study_extractions_snps, 
       imputed_studies <- data.table::data.table()
       if (file.exists(imputed_studies_file)) {
         imputed_studies <- data.table::fread(imputed_studies_file, showProgress = FALSE)
-        imputed_studies <- imputed_studies[study %in% studies_db$studies$data$study_name]
+        imputed_studies <- imputed_studies[study %in% studies_subset$study_name]
       }
 
       rare_standardised_studies <- data.table::data.table()
       if (file.exists(standard_studies_file)) {
         standardised_studies <- data.table::fread(standard_studies_file, showProgress = FALSE)
         rare_standardised_studies <- standardised_studies[
-          study %in% studies_db$studies$data$study_name &
+          study %in% studies_subset$study_name &
             variant_type != variant_types$common
         ]
       }
@@ -1228,76 +1255,98 @@ extract_associations_for_ld_block <- function(ld_block, study_extractions_snps, 
         return(NULL)
       }
 
-      associations <- apply(all_studies, 1, function(study) {
-        return(tryCatch(
+      # Many files are read as one stream, as opening each of the ~15M files in R took most of the run time
+      streams <- split(all_studies, ceiling(seq_len(nrow(all_studies)) / files_per_stream))
+      extractions <- lapply(streams, function(studies) {
+        studies[, file_number := seq_len(.N)]
+        study_specific_snps <- studies[
+          study_extractions_snps,
+          .(file_number, candidate_snp),
+          on = c("study" = "study_name"), nomatch = NULL, allow.cartesian = TRUE
+        ]
+        files_file <- tempfile(fileext = ".txt")
+        snps_file <- tempfile(fileext = ".txt")
+        writeLines(studies$file, files_file)
+        writeLines(
+          c(
+            unique(association_snps$candidate_snp),
+            paste(study_specific_snps$file_number, study_specific_snps$candidate_snp)
+          ),
+          snps_file
+        )
+        read_command <- paste(
+          "xargs -d '\\n' -a", shQuote(files_file), "gzip -dc",
+          "| awk -F '\\t' -v OFS='\\t'",
+          "-v", shQuote(paste0("needed_cols=", paste(needed_cols, collapse = " "))),
+          "-v", paste0("num_files=", nrow(studies)),
+          shQuote(awk_program), shQuote(snps_file), "-"
+        )
+
+        stream_extractions <- tryCatch(
           {
-            extractions <- data.table::fread(study[["file"]], showProgress = FALSE, nThread = 1)
-            needed_cols <- c("SNP", "BETA", "SE", "P", "EAF", "IMPUTED")
-            missing_cols <- setdiff(needed_cols, names(extractions))
-            for (col in missing_cols) {
-              if (col == "IMPUTED") {
-                extractions[, (col) := FALSE]
-              } else {
-                extractions[, (col) := NA]
-              }
-            }
-            extractions <- extractions[, ..needed_cols]
-
-            # Extract all SNPs in association_snps (for any study) - these are general
-            general_extractions <- extractions[SNP %in% association_snps$candidate_snp]
-            general_extractions[, study_name := study[["study"]]]
-            data.table::setnames(general_extractions, tolower(names(general_extractions)))
-
-            # Get SNPs that should be extracted for this specific study (from coloc_groups)
-            study_specific_snps <- association_snps[study_name == study[["study"]]]$candidate_snp
-            if (length(study_specific_snps) > 0) {
-              specific_association_extractions <- extractions[SNP %in% study_specific_snps]
-              study_snp_mapping <- data.table::as.data.table(
-                association_snps
-              )[
-                study_name == study[["study"]] &
-                  candidate_snp %in% study_specific_snps,
-                .(candidate_snp, study_name)
-              ]
-              specific_association_extractions <- study_snp_mapping[
-                specific_association_extractions,
-                on = c("candidate_snp" = "SNP")
-              ]
-              data.table::setnames(specific_association_extractions, "candidate_snp", "snp")
-              data.table::setnames(specific_association_extractions, tolower(names(specific_association_extractions)))
-            } else {
-              specific_association_extractions <- data.table::data.table()
-            }
-
-            specific_study_extractions <- data.table::data.table()
-            if (study[["study"]] %in% study_extractions_snps$study_name) {
-              relevant_study_extractions_snps <- study_extractions_snps[study_name == study[["study"]]]
-              specific_study_extractions <- extractions[SNP %in% relevant_study_extractions_snps$candidate_snp]
-              specific_study_extractions[, study_name := study[["study"]]]
-              data.table::setnames(specific_study_extractions, tolower(names(specific_study_extractions)))
-            }
-
-            general_extractions <- dplyr::bind_rows(general_extractions, specific_study_extractions)
-            if (nrow(general_extractions) > 0) {
-              general_extractions$general <- TRUE
-            }
-            specific_extractions <- dplyr::bind_rows(specific_association_extractions, specific_study_extractions)
-            if (nrow(specific_extractions) > 0) {
-              specific_extractions$general <- FALSE
-            }
-            return(dplyr::bind_rows(general_extractions, specific_extractions))
+            # pipefail, so a file that gzip can't fully read is an error too
+            data.table::fread(
+              cmd = paste("bash -o pipefail -c", shQuote(read_command)),
+              colClasses = list(character = "snp"),
+              showProgress = FALSE
+            )
           },
           error = function(e) {
-            message("Error processing file: ", study[["file"]], " - ", e)
+            message("Could not stream ", nrow(studies), " files in ", ld_block, ", reading them one at a time - ", e)
             return(NULL)
           }
-        ))
-      })
-      associations <- associations[!sapply(associations, is.null)]
-      if (length(associations) == 0) {
+        )
+        unlink(c(files_file, snps_file))
+
+        if (is.null(stream_extractions)) {
+          stream_extractions <- lapply(studies$file_number, function(current_file) {
+            return(tryCatch(
+              {
+                extractions <- data.table::fread(studies$file[current_file], showProgress = FALSE, nThread = 1)
+                missing_cols <- setdiff(needed_cols, names(extractions))
+                for (col in missing_cols) {
+                  if (col == "IMPUTED") {
+                    extractions[, (col) := FALSE]
+                  } else {
+                    extractions[, (col) := NA]
+                  }
+                }
+                file_snps <- c(
+                  association_snps$candidate_snp,
+                  study_specific_snps[file_number == current_file]$candidate_snp
+                )
+                extractions <- extractions[SNP %in% file_snps, ..needed_cols]
+                data.table::setnames(extractions, tolower(names(extractions)))
+                extractions[, file_number := current_file]
+                extractions
+              },
+              error = function(e) {
+                message("Error processing file: ", studies$file[current_file], " - ", e)
+                return(NULL)
+              }
+            ))
+          }) |> data.table::rbindlist(use.names = TRUE)
+        }
+        if (nrow(stream_extractions) == 0) {
+          return(NULL)
+        }
+        stream_extractions[, study_name := studies$study[file_number]]
+        return(stream_extractions)
+      }) |> data.table::rbindlist(use.names = TRUE)
+      if (nrow(extractions) == 0) {
         return(NULL)
       }
-      associations <- data.table::rbindlist(associations, fill = TRUE)
+
+      # Everything extracted is general, specific associations are the SNPs found for that study itself
+      specific_extractions <- dplyr::semi_join(
+        extractions,
+        dplyr::bind_rows(association_snps, study_extractions_snps),
+        by = c("study_name", "snp" = "candidate_snp")
+      )
+      associations <- dplyr::bind_rows(
+        dplyr::mutate(extractions, general = TRUE),
+        dplyr::mutate(specific_extractions, general = FALSE)
+      )
 
       associations <- variant_annotations_subset[associations, on = "snp"]
       associations <- studies_subset[associations, on = c("study_name" = "study_name")]

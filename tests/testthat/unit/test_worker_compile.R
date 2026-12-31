@@ -34,8 +34,9 @@ local_worker_compile <- function(env = parent.frame()) {
   vep_dir <- file.path(scratch_dir, "variant_annotation")
   dir.create(vep_dir, recursive = TRUE, showWarnings = FALSE)
   assign("variant_annotation_dir", paste0(vep_dir, "/"), envir = globalenv())
+  # snp isn't the first column in every version of the annotation file
   vroom::vroom_write(
-    data.frame(snp = c(flipped_snp, plain_snp), rsid = c("rs1", "rs2"), display_snp = NA, flipped = c(TRUE, FALSE)),
+    data.frame(rsid = c("rs1", "rs2"), flipped = c(TRUE, FALSE), display_snp = NA, snp = c(flipped_snp, plain_snp)),
     file.path(vep_dir, "vep_annotations_hg38.tsv.gz")
   )
   return(scratch_dir)

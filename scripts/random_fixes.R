@@ -2891,4 +2891,181 @@ fix_az_exwas_protein_genes <- function(version_results_dir, dry_run = TRUE) {
 }
 
 
+# One-off (Dec 2026): some imputed files were cut short when a bulk rewrite of them was stopped (Nov 2024, Jul 2025,
+# Oct 2025 and Jan 2026), so create_db logs "gzip: <file>: unexpected end of file" for them. For every imputed file with
+# that error in snakemake_log, this deletes the file and its finemapped files, and removes the study from the LD block's
+# imputed_studies.tsv and finemapped_studies.tsv, so the next run imputes and finemaps it again from its standardised
+# file. Files that are no longer corrupt, or whose standardised file is not intact, are left as they are.
+# Every removed row is written to pipeline_metadata/. Coloc keeps existing pairs, so run
+# remove_coloc_pairs_of_removed_imputations() on the logged rows afterwards, or the studies' old pairs are reused.
+# Run with dry_run = TRUE first, and only while the pipeline is not running.
+remove_corrupt_imputations_in_log <- function(
+  snakemake_log = glue::glue("{pipeline_metadata_dir}logs/snakemake.log"),
+  dry_run = TRUE,
+  mc.cores = 20
+) {
+  read_as_text <- function(file) {
+    return(vroom::vroom(
+      file,
+      delim = "\t",
+      col_types = vroom::cols(.default = "c"),
+      na = character(),
+      quote = "",
+      trim_ws = FALSE,
+      show_col_types = FALSE
+    ))
+  }
+  is_intact <- function(file) {
+    return(file.exists(file) && system2("gzip", c("-t", shQuote(file)), stderr = FALSE) == 0)
+  }
+
+  error_pattern <- "^gzip: (.*/imputed/.*\\.tsv\\.gz): unexpected end of file$"
+  log_lines <- readLines(snakemake_log, warn = FALSE)
+  files <- unique(sub(error_pattern, "\\1", grep(error_pattern, log_lines, value = TRUE)))
+
+  corrupt <- lapply(files, function(file) {
+    standardised_file <- sub("/imputed/", "/standardised/", file, fixed = TRUE)
+    if (!file.exists(file) || is_intact(file)) {
+      message(glue::glue("No longer corrupt, leaving as is: {file}"))
+      return(NULL)
+    }
+    if (!is_intact(standardised_file)) {
+      message(glue::glue("Can't be imputed again without {standardised_file}, leaving as is: {file}"))
+      return(NULL)
+    }
+    study_dir <- dirname(dirname(file))
+    extracted_snps <- read_as_text(file.path(study_dir, "extracted_snps.tsv"))
+    ld_block <- unique(extracted_snps$ld_block[basename(extracted_snps$file) == basename(file)])
+    if (length(ld_block) != 1) {
+      stop(glue::glue("Found {length(ld_block)} LD blocks for {file}"))
+    }
+    return(data.frame(study = basename(study_dir), study_dir = study_dir, file = file, ld_block = ld_block))
+  }) |> dplyr::bind_rows()
+  message(glue::glue("{length(files)} corrupt imputed files in {snakemake_log}, {nrow(corrupt)} to remove"))
+  if (nrow(corrupt) == 0) {
+    return(invisible(NULL))
+  }
+
+  removed <- parallel::mclapply(split(corrupt, corrupt$ld_block), mc.cores = mc.cores, function(corrupt_in_block) {
+    ld_block <- corrupt_in_block$ld_block[1]
+    paths <- ld_block_file_paths(ld_block)
+    removed_rows <- lapply(c("imputed_studies", "finemapped_studies"), function(table) {
+      rows <- read_as_text(paths[[table]])
+      to_remove <- rows$study %in% corrupt_in_block$study
+      if (!dry_run && any(to_remove)) {
+        # written to a temporary file first, so stopping this can't cut the table short
+        temp_file <- paste0(paths[[table]], "_tmp")
+        vroom::vroom_write(rows[!to_remove, ], temp_file, quote = "none", escape = "none")
+        file.rename(temp_file, paths[[table]])
+      }
+      return(dplyr::mutate(rows[to_remove, ], table = table, .before = 1))
+    }) |> dplyr::bind_rows()
+
+    finemapped_files <- Sys.glob(glue::glue(
+      "{corrupt_in_block$study_dir}/finemapped/{flattened_ld_block_name(ld_block)}_*"
+    ))
+    if (!dry_run) {
+      file.remove(c(corrupt_in_block$file, finemapped_files))
+    }
+    return(list(rows = removed_rows, files = c(corrupt_in_block$file, finemapped_files)))
+  })
+
+  failed <- vapply(removed, inherits, logical(1), what = "try-error")
+  removed_rows <- lapply(removed[!failed], function(block) block$rows) |> dplyr::bind_rows()
+  removed_files <- unlist(lapply(removed[!failed], function(block) block$files))
+  run_type <- ifelse(dry_run, "dry_run", "log")
+  log_prefix <- glue::glue("{pipeline_metadata_dir}corrupt_imputations_{run_type}_{format(Sys.time(), '%Y%m%d_%H%M')}")
+  vroom::vroom_write(removed_rows, glue::glue("{log_prefix}_rows.tsv"))
+  writeLines(removed_files, glue::glue("{log_prefix}_files.txt"))
+  message(glue::glue(
+    "{ifelse(dry_run, 'Dry run: would remove', 'Removed')} {sum(removed_rows$table == 'imputed_studies')} imputed and ",
+    "{sum(removed_rows$table == 'finemapped_studies')} finemapped rows, and {length(removed_files)} files, in ",
+    "{sum(!failed)} LD blocks. Logs: {log_prefix}_*"
+  ))
+  if (any(failed)) {
+    stop(glue::glue("{sum(failed)} LD blocks failed: {paste(names(removed)[failed], collapse = ', ')}"))
+  }
+  return(invisible(removed_rows))
+}
+
+
+# One-off (Dec 2026): removes the coloc pairs of the studies that remove_corrupt_imputations_in_log() removed from
+# their LD blocks' coloc_pairwise_results.tsv.gz, so the next run calculates them again from the new finemapped results.
+# removed_rows_file is that function's corrupt_imputations_log_<time>_rows.tsv. Pairs are matched on unique_study_id, as
+# pairs that could not be compared have no study_a and study_b. The files are filtered as a stream, as they hold up to
+# tens of millions of pairs, so the pairs that are kept are unchanged. The removed pairs are written to
+# pipeline_metadata/. Run with dry_run = TRUE first, and only while the pipeline is not running.
+remove_coloc_pairs_of_removed_imputations <- function(removed_rows_file, dry_run = TRUE, mc.cores = 32) {
+  removed_studies <- vroom::vroom(
+    removed_rows_file,
+    col_types = vroom::cols(.default = "c"),
+    show_col_types = FALSE
+  ) |>
+    dplyr::distinct(study, ld_block)
+  ld_blocks <- unique(removed_studies$ld_block)
+  coloc_files <- vapply(ld_blocks, function(ld_block) ld_block_file_paths(ld_block)$coloc_pairwise, character(1))
+  # largest first, so the slowest files don't start last
+  coloc_files <- sort(file.size(coloc_files) |> stats::setNames(coloc_files), decreasing = TRUE) |> names()
+
+  # unique_study_id is {study}_{ld_block}_{finemap number}
+  awk_program <- paste(
+    "NR == FNR {ids[$1]; next}",
+    "FNR == 1 {for (i = 1; i <= NF; i++) {",
+    "if ($i == \"unique_study_a\") a = i; if ($i == \"unique_study_b\") b = i};",
+    "if (!a || !b) exit 1; print; print > removed_file; next}",
+    "{id_a = $a; id_b = $b; sub(/_[0-9]+$/, \"\", id_a); sub(/_[0-9]+$/, \"\", id_b)}",
+    "(id_a in ids) || (id_b in ids) {print > removed_file; next}",
+    "{print}"
+  )
+  ids_file <- tempfile(fileext = ".txt")
+  writeLines(paste(removed_studies$study, removed_studies$ld_block, sep = "_"), ids_file)
+
+  removed <- parallel::mclapply(coloc_files, mc.cores = mc.cores, mc.preschedule = FALSE, function(coloc_file) {
+    removed_file <- tempfile(fileext = ".tsv")
+    temp_file <- paste0(coloc_file, "_tmp")
+    filter_command <- paste(
+      "gzip -dc", shQuote(coloc_file),
+      "| awk -F '\\t' -v", shQuote(paste0("removed_file=", removed_file)), shQuote(awk_program), shQuote(ids_file), "-",
+      ifelse(dry_run, "> /dev/null", paste("| gzip >", shQuote(temp_file)))
+    )
+    # pipefail, so a file that can't be fully read or written is never swapped in
+    if (system(paste("bash -o pipefail -c", shQuote(filter_command))) != 0) {
+      unlink(temp_file)
+      stop(glue::glue("Could not filter {coloc_file}, leaving it as is"))
+    }
+    removed_pairs <- vroom::vroom(
+      removed_file,
+      delim = "\t",
+      col_types = vroom::cols(.default = "c"),
+      na = character(),
+      altrep = FALSE,
+      show_col_types = FALSE
+    )
+    unlink(removed_file)
+    if (!dry_run && nrow(removed_pairs) > 0) {
+      file.rename(temp_file, coloc_file)
+    }
+    unlink(temp_file)
+    return(removed_pairs)
+  })
+  unlink(ids_file)
+
+  failed <- vapply(removed, inherits, logical(1), what = "try-error")
+  removed_pairs <- dplyr::bind_rows(removed[!failed])
+  run_type <- ifelse(dry_run, "dry_run", "log")
+  log_file <- glue::glue(
+    "{pipeline_metadata_dir}corrupt_imputations_coloc_pairs_{run_type}_{format(Sys.time(), '%Y%m%d_%H%M')}.tsv.gz"
+  )
+  vroom::vroom_write(removed_pairs, log_file)
+  message(glue::glue(
+    "{ifelse(dry_run, 'Dry run: would remove', 'Removed')} {nrow(removed_pairs)} coloc pairs of ",
+    "{nrow(removed_studies)} studies in {sum(!failed)} LD blocks. Log: {log_file}"
+  ))
+  if (any(failed)) {
+    stop(glue::glue("{sum(failed)} files failed: {paste(coloc_files[failed], collapse = ', ')}"))
+  }
+  return(invisible(removed_pairs))
+}
+
+
 dedupe_studies_processed()

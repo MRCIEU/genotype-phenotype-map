@@ -506,22 +506,28 @@ replace_except_first_two_dashes <- function(x) {
 }
 
 is_study_blocked <- function(block_list, study_name, cis_trans) {
-  blocked <- rep(FALSE, length(study_name))
   if (is.null(block_list) || nrow(block_list) == 0) {
-    return(blocked)
+    return(rep(FALSE, length(study_name)))
   }
   cis_trans <- if (is.null(cis_trans)) rep(NA_character_, length(study_name)) else as.character(cis_trans)
 
-  # one vectorised grepl per block list row over the distinct names: block lists have hundreds of rows and are checked
-  # against millions of coloc pairs that share a few thousand study names
+  block_cis <- as.character(block_list[["cis_trans"]])
+  any_cis_trans <- is.na(block_cis) | block_cis == "NA" | trimws(block_cis) == ""
+
+  # Most block list rows are one whole study name ("^name$"), which are all looked up at once: a grepl per row takes
+  # minutes over the millions of study names in compile_results.R
+  whole_name <- any_cis_trans & grepl("^\\^[A-Za-z0-9_.-]+\\$$", block_list[["id_pattern"]])
+  blocked <- study_name %in% gsub("[$^]", "", block_list[["id_pattern"]][whole_name])
+
+  # The other rows are one vectorised grepl each over the distinct names, as millions of coloc pairs share a few
+  # thousand study names
   unique_names <- unique(study_name)
   name_index <- match(study_name, unique_names)
-  for (j in seq_len(nrow(block_list))) {
+  for (j in which(!whole_name)) {
     pattern_regex <- gsub("\\.", "\\\\.", gsub("\\*", ".*", block_list[["id_pattern"]][j]))
     matches <- grepl(pattern_regex, unique_names)[name_index]
-    block_cis <- block_list[["cis_trans"]][j]
-    if (!(is.na(block_cis) || identical(block_cis, "NA") || trimws(as.character(block_cis)) == "")) {
-      matches <- matches & !is.na(cis_trans) & cis_trans == as.character(block_cis)
+    if (!any_cis_trans[j]) {
+      matches <- matches & !is.na(cis_trans) & cis_trans == block_cis[j]
     }
     blocked <- blocked | matches
   }

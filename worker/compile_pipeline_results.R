@@ -87,7 +87,7 @@ compile_results <- function(gwas_info) {
   view_guids <- c(gwas_info$metadata$guid, compare_guids)
   if (length(coloc_pairwise_results_files) > 0) {
     all_coloc_pairwise_results <- lapply(coloc_pairwise_results_files, function(file) {
-      cp_result <- data.table::fread(file, showProgress = FALSE) |>
+      cp_result <- fread_gz(file) |>
         dplyr::filter(study_a %in% view_guids | study_b %in% view_guids) |>
         dplyr::filter(PP.H4.abf >= posterior_prob_threshold_minimum & ignore == FALSE) |>
         dplyr::select(
@@ -167,16 +167,28 @@ compile_results <- function(gwas_info) {
       )
   }
 
+  # Filtered while streaming: reading all ~13M annotations took over a minute and 3GB of RAM on every upload.
+  # The snp column is found by name, as its position differs between versions of the file, and "snp" keeps the header
+  snps_to_annotate <- unique(c(
+    "snp", all_snps_in_ld_blocks, coloc_clustered_results$snp, compare_clustered_snps, rare_results$snp
+  ))
+  snps_to_annotate_file <- tempfile(fileext = ".txt")
+  writeLines(snps_to_annotate, snps_to_annotate_file)
+  awk_program <- paste(
+    "NR == FNR {ids[$1]; next}",
+    "FNR == 1 {for (i = 1; i <= NF; i++) if ($i == \"snp\") snp_column = i}",
+    "$snp_column in ids"
+  )
   variant_annotations <- data.table::fread(
-    file.path(variant_annotation_dir, "vep_annotations_hg38.tsv.gz"),
+    cmd = paste(
+      "zcat", shQuote(file.path(variant_annotation_dir, "vep_annotations_hg38.tsv.gz")),
+      "| awk -F '\\t'", shQuote(awk_program), shQuote(snps_to_annotate_file), "-"
+    ),
     select = c("snp", "rsid", "display_snp", "flipped"),
     showProgress = FALSE,
     colClasses = list(character = c("snp", "rsid", "display_snp"))
-  ) |>
-    dplyr::mutate(snp = trimws(snp)) |>
-    dplyr::filter(
-      snp %in% c(all_snps_in_ld_blocks, coloc_clustered_results$snp, compare_clustered_snps, rare_results$snp)
-    )
+  )
+  unlink(snps_to_annotate_file)
 
   # Rare results at variants without an annotation can't be shown, as in the main pipeline's create_db
   if (nrow(rare_results) > 0) {
@@ -283,6 +295,17 @@ compile_results <- function(gwas_info) {
     rare_results = rare_results,
     compare_updates = compare_updates
   ))
+}
+
+#' Read a gzipped TSV through zcat
+#'
+#' fread() decompresses .gz files in R, which is ~3 times slower for the thousands of small files read here.
+#'
+#' @param file The gzipped file to read.
+#' @param ... Arguments passed on to fread().
+#' @return A data.table.
+fread_gz <- function(file, ...) {
+  return(data.table::fread(cmd = paste("zcat", shQuote(file)), showProgress = FALSE, ...))
 }
 
 #' Select one upload's view of this run's coloc results
@@ -410,19 +433,14 @@ find_associations_for_coloc_clustered_snps <- function(
       return(NULL)
     }
 
-    avail_cols <- names(data.table::fread(file_path, nrows = 0, showProgress = FALSE))
+    avail_cols <- unlist(strsplit(readLines(file_path, n = 1), "\t"))
     required <- c("SNP", "BETA", "SE", "EAF")
     if (!all(required %in% avail_cols)) {
       return(NULL)
     }
     cols_to_read <- c(required, if ("IMPUTED" %in% avail_cols) "IMPUTED")
 
-    gwas <- data.table::fread(
-      file_path,
-      select = cols_to_read,
-      showProgress = FALSE,
-      nThread = 1
-    )
+    gwas <- fread_gz(file_path, select = cols_to_read, nThread = 1)
 
     gwas <- gwas[SNP %in% target_snps]
     if (nrow(gwas) == 0) {
@@ -520,11 +538,7 @@ find_associations_for_rare_results <- function(gwas_info, rare_results, compare_
       return(NULL)
     }
     block_rows <- gp_map_rows[gp_map_rows$ld_block == ld_block, ]
-    gwas <- data.table::fread(
-      rare_significant_variants_file,
-      select = c("study", "SNP", "BETA", "SE", "P", "EAF"),
-      showProgress = FALSE
-    )
+    gwas <- fread_gz(rare_significant_variants_file, select = c("study", "SNP", "BETA", "SE", "P", "EAF"))
     return(gwas[paste(study, SNP) %in% paste(block_rows$study, block_rows$snp)])
   })
 
@@ -603,7 +617,7 @@ concatenate_file_with_lbfs <- function(gwas_info, study_extractions) {
       next
     }
 
-    dt <- data.table::fread(file_path, showProgress = FALSE)
+    dt <- fread_gz(file_path)
     if (nrow(dt) > 0) {
       data.table::fwrite(dt, lbfs_concatenated_file,
         append = TRUE,
@@ -611,8 +625,6 @@ concatenate_file_with_lbfs <- function(gwas_info, study_extractions) {
       )
       written_files <- written_files + 1
     }
-    rm(dt)
-    gc(verbose = FALSE)
   }
 
   if (written_files == 0 || !file.exists(lbfs_concatenated_file)) {

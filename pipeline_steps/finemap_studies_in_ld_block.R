@@ -39,15 +39,31 @@ variant_annotations <- NULL
 
 load_variant_annotations <- function(ld_block) {
   if (is.null(variant_annotations)) {
-    # only this block's variants are looked up, and keeping all of them in memory made every gc() take over a second
+    # Only this block's variants are looked up. Filtered while streaming, as reading all ~13M annotations took over 30
+    # seconds per block. Columns are found by name, as their position differs between versions of the file
     block <- ld_block_components(ld_block)
+    awk_program <- paste(
+      "NR == 1 {for (i = 1; i <= NF; i++) {",
+      "if ($i == \"chr\") chr_column = i; if ($i == \"bp\") bp_column = i",
+      "}; print; next}",
+      "$chr_column == chr && $bp_column >= start && $bp_column <= stop"
+    )
+    filter_command <- paste(
+      "zcat", shQuote(file.path(variant_annotation_dir, "vep_annotations_hg38.tsv.gz")),
+      "| awk -F '\\t'",
+      "-v", paste0("chr=", block$chr),
+      "-v", paste0("start=", block$start),
+      "-v", paste0("stop=", block$stop),
+      shQuote(awk_program)
+    )
     variant_annotations <<- vroom::vroom(
-      file.path(variant_annotation_dir, "vep_annotations_hg38.tsv.gz"),
+      pipe(filter_command),
+      delim = "\t",
       col_select = c("chr", "bp", "snp"),
+      col_types = vroom::cols(chr = "d", bp = "d", snp = "c", .default = "c"),
       altrep = FALSE,
       show_col_types = FALSE
-    ) |>
-      dplyr::filter(chr == as.numeric(block$chr) & bp >= block$start & bp <= block$stop)
+    )
   }
   return(variant_annotations)
 }

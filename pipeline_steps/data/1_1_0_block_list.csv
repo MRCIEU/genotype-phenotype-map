@@ -1,9 +1,11 @@
 id_pattern,cis_trans
-ukb-ppp-european-*,trans
 interval-*,trans
 decode-*,NA
 GTEx-methQTL-*,NA
 skin-consortium-*,NA
+BrainMeta-trans-*,NA
+Western-CSF-pQTL-*,trans
+GTEx-pQTL-*,NA
 ^ebi-a-GCST001790$,NA
 ^ebi-a-GCST003116$,NA
 ^ebi-a-GCST003374$,NA
@@ -337,3 +339,5 @@ skin-consortium-*,NA
 ^ukb-d-N87$,NA
 ^ukb-d-N92$,NA
 ^ebi-a-GCST90018789$,NA
+^ebi-a-GCST006867$,NA
+^ukb-b-11972$,NA

@@ -154,8 +154,17 @@ dat[, P := 10^-LOG10P]
   individuals, genome-wide, 7.3 to 7.5 million variants. Registered in December 2026.
 - GWAS Catalog `GCST90421033` to `GCST90428040`: 7,008 PLINK2 files on GRCh38, one per aptamer, in
   `/local-scratch/data/raw/csf_western2024/`. Output `Western-CSF-pQTL/01` to `48`, dense BESDs.
-- `columns` are the ones that are in `format_qtl_to_esd.R` now. A row per aptamer in the manifest, with `PROBE` (`10000_28`), `ENSG`
-  and `GENE`.
+- A row per aptamer in the manifest, with `PROBE` (`10000_28`), `ENSG` and `GENE`:
+
+```r
+columns <- c(
+  CHR = "chromosome", BP = "base_pair_location", EA = "effect_allele", OA = "other_allele",
+  EAF = "effect_allele_frequency", BETA = "beta", SE = "standard_error", LOG10P = "neg_log_10_p_value"
+)
+# in adapt_source
+dat[, P := 10^-LOG10P]
+```
+
 - **The sample size differs between proteins** (2,326 to 3,506, from the Catalog), so each BESD has proteins with the same one:
   01-23 have 3,506, 24-27 3,334, 28 3,283, 29 3,111, 30-35 2,721, 36-46 2,549, 47 2,498 and 48 2,326.
 - The Catalog only gives the protein's name, and the aptamer if a name is there more than once (`(analyte X11591.43)`). The names
@@ -174,6 +183,56 @@ dat[, P := 10^-LOG10P]
 - Proteins whose gene is only on alternate contigs (such as `KIR2DS2` and `LILRA3`) are placed at a neighbouring gene and have
   no ENSG.
 
+## GTEx proteins
+
+- Fang et al., *Cell* 2026, `10.1016/j.cell.2026.12.001` (medRxiv `10.1101/2025.01.10.25320181`). TMT mass spectrometry of five
+  GTEx tissues, cis only (1 Mb around the gene), GRCh38, variants from the v8 genomes. Registered in December 2026, as source `gtex_pqtl`.
+- `https://gtexportal.org/home/downloads/egtex/proteomics`, folder `fang-paper`: `{tissue}.allpairs_nobsGE72.txt.gz` has every tested
+  pair, and is PLINK `--linear` output. `pQTL_Input.*` are the proteins and covariates. Output `GTEx-pQTL/{tissue}-n{N}`.
+
+| Tissue | Label | Highest N | Proteins | With a P < 5e-8 | With a P < 1.5e-4 |
+| --- | --- | --- | --- | --- | --- |
+| Colon | Colon Sigmoid | 129 | 6,164 | 208 | 1,517 |
+| Heart | Heart Left Ventricle | 127 | 5,893 | 203 | 1,397 |
+| Liver | Liver | 130 | 7,341 | 235 | 1,667 |
+| Lung | Lung | 132 | 7,486 | 120 | 1,515 |
+| Thyroid | Thyroid | 141 | 6,823 | 181 | 1,574 |
+
+- **The sample size differs between proteins** (72 to 141), as not every protein was measured in every donor. So each tissue was first
+  split into a file per N (304 in all), with N the number of donors with a value in `protein_normalized`. About two thirds of the
+  proteins have the highest N of their tissue.
+- `A1` is the effect allele and the minor one, so it is the reference allele for a quarter of the variants. There is no SE or allele
+  frequency. The manifest has two columns of its own: `protein_file` (`protein_normalized`, which has the ENSGs) and
+  `model_parameters`:
+
+```r
+columns <- c(
+  VARIANT = "SNP", CHR = "CHR", BP = "BP", EA = "A1", N = "NMISS", BETA = "BETA", T_STATISTIC = "STAT",
+  GENE = "gene_name"
+)
+# in adapt_source
+dat[, c("REF", "ALT") := data.table::tstrsplit(VARIANT, "_", fixed = TRUE, keep = 3:4)]
+dat[, OA := data.table::fifelse(EA == ALT, REF, ALT)]
+dat[, SE := abs(BETA / T_STATISTIC)]
+dat[, P := 2 * pt(-abs(T_STATISTIC), N - as.integer(dataset$model_parameters))]
+proteins <- data.table::fread(dataset$protein_file, select = c("gene_name", "gene_id"))
+dat[proteins, on = c(GENE = "gene_name"), PROBE := i.gene_id]
+```
+
+- P was computed again because the source's has 4 digits, and smr makes the SE from it: for a P near 1 that SE would be far off.
+  `model_parameters` is the number of published covariates plus 4 (the intercept, the variant, and age and ischaemic time, which are
+  not published): 11 for colon and thyroid, 12 for the others. This gives the source's P to within its rounding.
+- **The donors are not all European**, as in the other GTEx sets: 11 to 16% per tissue are away from the main cluster on
+  genotype PC1. The published results are of all donors, with 3 genotype PCs as covariates.
+- Checked with the EUR LD panel, as the source has no frequencies (the only warning of `check_besd.py`): `A1` is its minor
+  allele for 99.9% of the variants with a MAF < 0.4, and the slope of log(SE) on log(2f(1-f)) is -0.46. Of the best SNPs with a
+  P < 5e-8 that are also an eQTL of the gene in GTEx v10, 94% (487 of 519) have the same direction.
+- The SEs of strong signals are larger than the source's beta / t, as smr takes z from the P of a t-test with about 120 degrees of
+  freedom: 6% at |t| = 5.5, 18% at 10, and 37% for the strongest one in liver (`ERAP2`). Betas and P are those of the source.
+- 99 of the 33,707 studies (38 genes) do not link to a gene. Most are readthrough genes that are not in `gene_info.tsv`, and
+  `PAXX` is there under its current ENSG, but the source has it as `C9orf142`.
+- 396 rows were dropped because an insertion and a deletion at the same position get the same SNP id. The one with the lowest P was kept.
+
 ## Others
 
-Brain-eMeta, BrainMeta cis-eQTL, deCODE, eQTLGen, GoDMC, GTEx and OneK1K were made before this folder had a script for them.
+Brain-eMeta, BrainMeta cis-eQTL, deCODE, eQTLGen, GoDMC, GTEx eQTL and sQTL, and OneK1K were made before this folder had a script for them.

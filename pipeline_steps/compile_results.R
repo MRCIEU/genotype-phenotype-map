@@ -119,13 +119,14 @@ main <- function() {
   vroom::vroom_write(pipeline_data$study_extractions, args$study_extractions_file)
   vroom::vroom_write(pipeline_data$rare_results, args$rare_results_file)
   vroom::vroom_write(pipeline_data$coloc_clustered_results, args$coloc_clustered_results_file)
-  # vroom_write fails on >2GB chunks ("too large a block specified") at ~1B rows; fwrite handles it.
-  # nThread is given as the per LD block reads call setDTthreads(1) for the whole process, and gzipping ~1B rows on
-  # 1 thread takes ~3 hours
-  data.table::fwrite(
-    pipeline_data$coloc_pairwise_results, args$coloc_pairwise_results_file,
-    sep = "\t", na = "NA", nThread = 16
-  )
+  # The parts are already gzipped, and gzip files joined end to end are one valid gzip file
+  file.create(args$coloc_pairwise_results_file)
+  joined <- file.append(args$coloc_pairwise_results_file, pipeline_data$coloc_pairwise_parts)
+  if (!all(joined)) {
+    # an error still exits with status 0, so a half written file would look finished to snakemake
+    file.remove(args$coloc_pairwise_results_file)
+    stop("Error: could not join all of the coloc_pairwise parts")
+  }
   return()
 }
 
@@ -146,6 +147,89 @@ aggregate_data_produced_by_pipeline <- function(
   extracted_studies <- lapply(extracted_studies_files, function(file) {
     return(vroom::vroom(file, show_col_types = F))
   }) |> dplyr::bind_rows()
+
+  # Extractions are blocked per study and LD block, using the cis_trans of the extraction, as the
+  # pairwise, clustered and rare results have no cis_trans column
+  blocked_keys <- character(0)
+  if (!is.null(block_list) && nrow(block_list) > 0) {
+    blocked_extractions <- extracted_studies |>
+      dplyr::filter(is_study_blocked(block_list, study, cis_trans)) |>
+      dplyr::distinct(study, ld_block)
+    blocked_keys <- paste(blocked_extractions$study, blocked_extractions$ld_block)
+    message(glue::glue("Blocking {nrow(blocked_extractions)} study extraction(s) from {block_list_path}"))
+  }
+
+  allowed_studies <- NULL
+  if (!is.null(allow_list) && nrow(allow_list) > 0) {
+    unblocked_extractions <- extracted_studies |> dplyr::filter(!paste(study, ld_block) %in% blocked_keys)
+    all_studies <- unique(unblocked_extractions$study)
+    allowed_studies <- all_studies[is_study_blocked(allow_list, all_studies, rep(NA_character_, length(all_studies)))]
+    message(glue::glue("Allowing {length(allowed_studies)} studies from {args$allow_list}"))
+  }
+
+  message("Aggregating coloc_pairwise")
+  pairwise_coloc_input_files <- Filter(
+    function(file) file.exists(file),
+    file.path(ld_info$ld_block_data, file_names$coloc_pairwise)
+  )
+  message(glue::glue("Reading {length(pairwise_coloc_input_files)} coloc_pairwise file(s)"))
+  # Each fork filters one LD block and writes it as a gzipped part, which main() joins together: passing ~1.2B rows
+  # back to this process took over an hour and ~400GB of RAM. This is before the other tables are read, so that the
+  # forks stay small.
+  # Keep weakly informative pairs only (H3 or H4 above a low floor); full pairs remain in per-block files.
+  coloc_pairwise_compile_pp_threshold <- 0.2
+  coloc_pairwise_parts <- file.path(
+    tempdir(), glue::glue("coloc_pairwise_part_{seq_along(pairwise_coloc_input_files)}.tsv.gz")
+  )
+  coloc_pairwise_blocks <- parallel::mclapply(
+    seq_along(pairwise_coloc_input_files),
+    mc.cores = 32,
+    mc.preschedule = FALSE,
+    function(i) {
+      data.table::setDTthreads(1)
+      pairs <- data.table::fread(pairwise_coloc_input_files[i], showProgress = FALSE)
+      pairs <- pairs[
+        PP.H4.abf > coloc_pairwise_compile_pp_threshold |
+          PP.H3.abf > coloc_pairwise_compile_pp_threshold
+      ]
+      if (length(blocked_keys) > 0) {
+        pairs <- pairs[
+          !paste(study_a, ld_block) %in% blocked_keys &
+            !paste(study_b, ld_block) %in% blocked_keys
+        ]
+      }
+      released_keys <- NULL
+      if (!is.null(allowed_studies)) {
+        pairs <- pairs[study_a %in% allowed_studies | study_b %in% allowed_studies]
+        released_keys <- unique(pairs[, list(study = c(study_a, study_b), ld_block = c(ld_block, ld_block))])
+      }
+      # fwrite makes an invalid gzip file out of 0 rows, so an LD block without any pairs has no part
+      if (nrow(pairs) > 0) {
+        data.table::fwrite(pairs, coloc_pairwise_parts[i], sep = "\t", na = "NA", col.names = FALSE)
+      }
+      return(list(rows = nrow(pairs), header = pairs[0], released_keys = released_keys))
+    }
+  )
+
+  # mclapply only warns about a failed fork, which would leave its LD block out of the release
+  failed_blocks <- !vapply(coloc_pairwise_blocks, is.list, logical(1))
+  if (any(failed_blocks)) {
+    failures <- paste(pairwise_coloc_input_files[failed_blocks], as.character(coloc_pairwise_blocks[failed_blocks]))
+    stop("Error: could not compile coloc_pairwise file(s):\n", paste(failures, collapse = "\n"))
+  }
+  if (length(unique(lapply(coloc_pairwise_blocks, function(block) names(block$header)))) > 1) {
+    stop("Error: the coloc_pairwise files do not all have the same columns")
+  }
+
+  coloc_pairwise_rows <- vapply(coloc_pairwise_blocks, function(block) block$rows, numeric(1))
+  coloc_pairwise_header <- if (length(coloc_pairwise_blocks) > 0) coloc_pairwise_blocks[[1]]$header else data.frame()
+  coloc_pairwise_header_file <- file.path(tempdir(), "coloc_pairwise_header.tsv.gz")
+  vroom::vroom_write(coloc_pairwise_header, coloc_pairwise_header_file)
+  coloc_pairwise_parts <- c(coloc_pairwise_header_file, coloc_pairwise_parts[coloc_pairwise_rows > 0])
+  message(glue::glue(
+    "pairwise coloc results: {sum(coloc_pairwise_rows)} ",
+    "(kept PP.H3 or PP.H4 > {coloc_pairwise_compile_pp_threshold} per LD block)"
+  ))
 
   message("Aggregating standardised_studies")
   standardised_studies_files <- Filter(
@@ -176,38 +260,6 @@ aggregate_data_produced_by_pipeline <- function(
   finemapped_studies <- lapply(finemapped_studies_files, function(file) {
     return(vroom::vroom(file, show_col_types = F, col_types = finemapped_column_types))
   }) |> dplyr::bind_rows()
-
-  message("Aggregating coloc_pairwise")
-  pairwise_coloc_input_files <- Filter(
-    function(file) file.exists(file),
-    file.path(ld_info$ld_block_data, file_names$coloc_pairwise)
-  )
-  message(glue::glue("Reading {length(pairwise_coloc_input_files)} coloc_pairwise file(s)"))
-  # Read/filter per LD block: multi-file vroom() is fragile at this scale, and the
-  # unfiltered pairwise table exceeds R's ~2.1B row limit. Keep weakly informative
-  # pairs only (H3 or H4 above a low floor); full pairs remain in per-block files.
-  coloc_pairwise_compile_pp_threshold <- 0.2
-  # one fork per file, as a forked child can't return more than 2GB, and 1 file at a time (~190GB of gz) took ~2 hours
-  coloc_pairwise_results <- parallel::mclapply(
-    pairwise_coloc_input_files,
-    mc.cores = 8,
-    mc.preschedule = FALSE,
-    function(file) {
-      data.table::setDTthreads(1)
-      pairs <- data.table::fread(file, showProgress = FALSE)
-      pairs <- pairs[
-        PP.H4.abf > coloc_pairwise_compile_pp_threshold |
-          PP.H3.abf > coloc_pairwise_compile_pp_threshold
-      ]
-      return(pairs)
-    }
-  ) |>
-    data.table::rbindlist(use.names = TRUE, fill = TRUE) |>
-    tibble::as_tibble()
-  message(glue::glue(
-    "pairwise coloc results: {nrow(coloc_pairwise_results)} ",
-    "(kept PP.H3 or PP.H4 > {coloc_pairwise_compile_pp_threshold} per LD block)"
-  ))
 
   message("Aggregating coloc_clustered")
   coloc_clustered_input_files <- Filter(
@@ -297,14 +349,6 @@ aggregate_data_produced_by_pipeline <- function(
   }
 
   if (!is.null(block_list) && nrow(block_list) > 0) {
-    # Extractions are blocked per study and LD block, using the cis_trans of the extraction, as the
-    # pairwise, clustered and rare results have no cis_trans column
-    blocked_extractions <- extracted_studies |>
-      dplyr::filter(is_study_blocked(block_list, study, cis_trans)) |>
-      dplyr::distinct(study, ld_block)
-    blocked_keys <- paste(blocked_extractions$study, blocked_extractions$ld_block)
-    message(glue::glue("Blocking {nrow(blocked_extractions)} study extraction(s) from {block_list_path}"))
-
     extracted_studies <- extracted_studies |> dplyr::filter(!paste(study, ld_block) %in% blocked_keys)
     standardised_studies <- standardised_studies |> dplyr::filter(!paste(study, ld_block) %in% blocked_keys)
     imputed_studies <- imputed_studies |> dplyr::filter(!paste(study, ld_block) %in% blocked_keys)
@@ -320,32 +364,22 @@ aggregate_data_produced_by_pipeline <- function(
           study_name %in% studies_processed$trait
       )
 
-    coloc_pairwise_results <- coloc_pairwise_results |>
-      dplyr::filter(
-        !paste(study_a, ld_block) %in% blocked_keys &
-          !paste(study_b, ld_block) %in% blocked_keys
-      )
-
     coloc_clustered_results <- coloc_clustered_results |>
       dplyr::filter(!paste(sub("_.*", "", unique_study_id), ld_block) %in% blocked_keys)
 
     if (nrow(compare_rare_results) > 0 && "traits" %in% names(compare_rare_results)) {
+      # One lookup for every trait of every row: %in% per row hashes all of the (millions of) blocked keys each time
+      rare_traits <- strsplit(compare_rare_results$traits, ", ")
+      rare_rows <- rep(seq_along(rare_traits), lengths(rare_traits))
+      rare_studies <- sub("_.*", "", trimws(unlist(rare_traits)))
+      blocked_rows <- rare_rows[paste(rare_studies, compare_rare_results$ld_block[rare_rows]) %in% blocked_keys]
       compare_rare_results <- compare_rare_results |>
-        dplyr::filter(mapply(function(ids, block) {
-          return(!any(paste(sub("_.*", "", trimws(ids)), block) %in% blocked_keys))
-        }, strsplit(traits, ", "), ld_block))
+        dplyr::filter(!dplyr::row_number() %in% blocked_rows)
     }
   }
 
-  if (!is.null(allow_list) && nrow(allow_list) > 0) {
+  if (!is.null(allowed_studies)) {
     # A side release keeps the allowed studies, plus the studies and LD blocks they colocalise with
-    all_studies <- unique(extracted_studies$study)
-    allowed_studies <- all_studies[is_study_blocked(allow_list, all_studies, rep(NA_character_, length(all_studies)))]
-    message(glue::glue("Allowing {length(allowed_studies)} studies from {args$allow_list}"))
-
-    coloc_pairwise_results <- coloc_pairwise_results |>
-      dplyr::filter(study_a %in% allowed_studies | study_b %in% allowed_studies)
-
     coloc_clustered_results <- coloc_clustered_results |>
       dplyr::group_by(ld_block, component) |>
       dplyr::filter(any(sub("_.*", "", unique_study_id) %in% allowed_studies)) |>
@@ -365,8 +399,7 @@ aggregate_data_produced_by_pipeline <- function(
 
     released_keys <- dplyr::bind_rows(
       extracted_studies |> dplyr::filter(study %in% allowed_studies) |> dplyr::select(study, ld_block),
-      coloc_pairwise_results |> dplyr::select(study = study_a, ld_block),
-      coloc_pairwise_results |> dplyr::select(study = study_b, ld_block),
+      lapply(coloc_pairwise_blocks, function(block) block$released_keys) |> dplyr::bind_rows(),
       coloc_clustered_results |> dplyr::transmute(study = sub("_.*", "", unique_study_id), ld_block),
       rare_keys
     ) |>
@@ -389,7 +422,7 @@ aggregate_data_produced_by_pipeline <- function(
     standardised_studies = standardised_studies,
     imputed_studies = imputed_studies,
     finemapped_studies = finemapped_studies,
-    coloc_pairwise_results = coloc_pairwise_results,
+    coloc_pairwise_parts = coloc_pairwise_parts,
     coloc_clustered_results = coloc_clustered_results,
     rare_results = compare_rare_results,
     studies_processed = studies_processed,
